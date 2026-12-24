@@ -1,0 +1,21 @@
+# Process names come from public sources and still need checking on a real machine.
+id = "valorant"
+name = "VALORANT"
+verified = false
+
+[[process]]
+path = 'Win64\VALORANT-Win64-Shipping.exe'
+role = "game"
+inherit = true
+
+[[process]]
+path = 'Riot Client\RiotClientServices.exe'
+role = "launcher"
+
+[[process]]
+path = 'Riot Vanguard\vgc.exe'
+role = "anticheat"
+
+[[process]]
+path = 'Riot Vanguard\vgtray.exe'
+role = "anticheat"

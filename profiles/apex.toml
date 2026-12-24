@@ -1,0 +1,23 @@
+# Process names come from public sources and still need checking on a real machine.
+id = "apex"
+name = "Apex Legends"
+verified = false
+
+[[process]]
+path = 'Apex Legends\r5apex.exe'
+role = "game"
+inherit = true
+
+[[process]]
+path = 'Apex Legends\r5apex_dx12.exe'
+role = "game"
+inherit = true
+
+[[process]]
+path = 'Apex Legends\start_protected_game.exe'
+role = "anticheat"
+inherit = true
+
+[[process]]
+path = 'EasyAntiCheat_EOS\EasyAntiCheat_EOS.exe'
+role = "anticheat"

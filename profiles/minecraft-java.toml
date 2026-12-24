@@ -1,0 +1,20 @@
+# Process names come from public sources and still need checking on a real machine.
+# The game is a javaw.exe started by the launcher, so it is matched by inheritance.
+id = "minecraft-java"
+name = "Minecraft: Java Edition"
+verified = false
+
+[[process]]
+path = 'Minecraft Launcher\MinecraftLauncher.exe'
+role = "launcher"
+inherit = true
+
+[[process]]
+path = 'java-runtime-delta\bin\javaw.exe'
+role = "game"
+inherit = true
+
+[[process]]
+path = 'java-runtime-gamma\bin\javaw.exe'
+role = "game"
+inherit = true
