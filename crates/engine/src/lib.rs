@@ -11,8 +11,9 @@ mod router;
 mod stats;
 mod wireguard;
 
+use std::collections::HashSet;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -41,6 +42,8 @@ pub struct Engine {
     wireguard: Option<WireGuard>,
     sweeper: tokio::task::JoinHandle<()>,
     thread: Option<JoinHandle<()>>,
+    /// The reader may never go idle under load, so it checks this as well.
+    stop: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -88,9 +91,18 @@ impl Engine {
                 }
             }
         });
+        let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::Builder::new().name("tun".into()).spawn({
             let (tun, router) = (tun.clone(), router.clone());
-            move || while tun.receive(|p| router.handle(p)).is_ok() {}
+            let stop = stop.clone();
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Err(e) = tun.receive(|p| router.handle(p)) {
+                        tracing::info!("TUN reader stopped: {e}");
+                        break;
+                    }
+                }
+            }
         })?;
         Ok(Self {
             tun,
@@ -99,6 +111,7 @@ impl Engine {
             wireguard: Some(wireguard),
             sweeper,
             thread: Some(thread),
+            stop,
         })
     }
 
@@ -109,8 +122,14 @@ impl Engine {
         }
     }
 
-    pub async fn last_handshake(&self) -> Option<Duration> {
-        self.wireguard.as_ref()?.last_handshake().await
+    /// False once the adapter has failed and packets are no longer read.
+    pub fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// Addresses that direct programs have been sending UDP to lately.
+    pub fn direct_udp_remotes(&self) -> HashSet<IpAddr> {
+        self.router.udp.active_remotes()
     }
 
     pub fn stats(&self) -> &Stats {
@@ -121,6 +140,9 @@ impl Engine {
     pub async fn set_physical(&self, p: Physical) -> io::Result<()> {
         self.egress.set(p);
         self.router.udp.reset();
+        if p == Physical::default() {
+            return Ok(());
+        }
         match &self.wireguard {
             Some(w) => w.rebind().await,
             None => Ok(()),
@@ -144,6 +166,7 @@ impl Engine {
         self.sweeper.abort();
         self.router.tcp.stop();
         self.router.udp.clear();
+        self.stop.store(true, Ordering::Relaxed);
         self.tun.shutdown();
         if let Some(t) = self.thread.take() {
             let _ = t.join();

@@ -55,7 +55,7 @@ async fn serve(
     let (mut rx, mut tx) = tokio::io::split(stream);
     let hello = tokio::time::timeout(HELLO_TIMEOUT, frame::read::<ClientMsg>(&mut rx)).await??;
     let version = PROTOCOL_VERSION;
-    frame::write(&mut tx, &ServerMsg::Hello { version }).await?;
+    write(&mut tx, &ServerMsg::Hello { version }).await?;
     if !matches!(hello, ClientMsg::Hello { version: v } if v == version) {
         return Err(io::Error::other("protocol version mismatch"));
     }

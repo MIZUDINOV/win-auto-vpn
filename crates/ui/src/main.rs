@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod backend;
+mod client;
 mod controller;
 mod demo;
 mod tray;
@@ -83,20 +84,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend: Box<dyn Backend> = if demo {
         Box::new(demo::Demo::new(sink))
     } else {
-        Box::new(Offline)
+        Box::new(client::Client::start(sink)?)
     };
+    let weak = window.as_weak();
     let _controller = Controller::start(window, backend, tray);
+    // `--demo --scene=3` opens a particular situation, for screenshots.
+    if demo
+        && let Some(n) = args.iter().find_map(|a| a.strip_prefix("--scene="))
+        && let (Ok(n), Some(w)) = (n.parse(), weak.upgrade())
+    {
+        w.global::<App>().invoke_demo_scene(n);
+    }
     slint::run_event_loop_until_quit()?;
     Controller::stop();
     Ok(())
-}
-
-/// Placeholder until the pipe client exists.
-struct Offline;
-
-impl Backend for Offline {
-    fn send(&self, _msg: vpn_ipc::ClientMsg) {}
-    fn close_game(&self, pids: &[u32]) {
-        win::close_windows(pids);
-    }
 }

@@ -173,12 +173,6 @@ impl WireGuard {
             .map_err(io::Error::other)
     }
 
-    /// Time since the last completed handshake.
-    pub async fn last_handshake(&self) -> Option<Duration> {
-        let peers = self.device.peers().await;
-        peers.first()?.stats.last_handshake
-    }
-
     /// Opens a new socket on the current physical interface.
     pub async fn rebind(&self) -> io::Result<()> {
         self.device.suspend().await;

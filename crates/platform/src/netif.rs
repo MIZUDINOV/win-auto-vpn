@@ -6,14 +6,16 @@
 use std::ffi::c_void;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use ipnet::IpNet;
-use windows::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
-    IpDadStatePreferred, MIB_IPPROTO_NETMGMT, SOCKADDR_INET, SOCKET, setsockopt,
+    IpDadStatePreferred, MIB_IPPROTO_NETMGMT, RouterDiscoveryDisabled, SOCKADDR_INET, SOCKET,
+    setsockopt,
 };
 use windows::core::PWSTR;
 
@@ -183,7 +185,8 @@ fn ignore_existing(code: u32) -> io::Result<()> {
     check(code)
 }
 
-/// Sets the MTU and a low metric so that the adapter's DNS is preferred.
+/// Sets the MTU and a low metric so that the adapter's DNS is preferred. May
+/// block for up to two seconds.
 pub fn configure(tun: u64, v6: bool, mtu: u16) -> io::Result<()> {
     let mut row = MIB_IPINTERFACE_ROW {
         Family: if v6 { AF_INET6 } else { AF_INET },
@@ -192,7 +195,19 @@ pub fn configure(tun: u64, v6: bool, mtu: u16) -> io::Result<()> {
     };
     // SAFETY: the row is filled by the first call and passed back changed.
     unsafe {
-        check(GetIpInterfaceEntry(&mut row).0)?;
+        // Windows attaches IPv4 and IPv6 to a new adapter with a short delay.
+        let mut code = GetIpInterfaceEntry(&mut row).0;
+        for _ in 0..40 {
+            if code != ERROR_NOT_FOUND.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            code = GetIpInterfaceEntry(&mut row).0;
+        }
+        check(code)?;
+        // Addresses are usable at once, and routers cannot be learned.
+        row.DadTransmits = 0;
+        row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
         // The API rejects the value it returns itself unless this is zero.
         row.SitePrefixLength = 0;
         row.UseAutomaticMetric = 0;
@@ -200,13 +215,6 @@ pub fn configure(tun: u64, v6: bool, mtu: u16) -> io::Result<()> {
         row.NlMtu = mtu.into();
         check(SetIpInterfaceEntry(&mut row).0)
     }
-}
-
-pub fn index(tun: u64) -> io::Result<u32> {
-    let mut index = 0;
-    // SAFETY: valid input and output pointers.
-    unsafe { check(ConvertInterfaceLuidToIndex(&luid(tun), &mut index).0)? };
-    Ok(index)
 }
 
 /// Sets the DNS servers of the TUN adapter for one address family.

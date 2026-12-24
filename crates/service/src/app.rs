@@ -25,7 +25,7 @@ const MAX_GROUPS: usize = 200;
 const MAX_IGNORED: usize = 500;
 /// Data goes out but nothing comes back for this long: the link is down.
 const STALLED_SECONDS: u32 = 15;
-const BOOT_RETRY: Duration = Duration::from_secs(10);
+const RETRY: Duration = Duration::from_secs(10);
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(5);
 
 type Attempt = JoinHandle<io::Result<Active>>;
@@ -47,6 +47,8 @@ enum Vpn {
 pub struct App {
     store: Store,
     config: Config,
+    /// What may be shown of the stored VPN profile.
+    profile: Option<ProfileView>,
     table: Arc<Mutex<ProcessTable>>,
     classifier: Classifier,
     games: Games,
@@ -54,8 +56,9 @@ pub struct App {
     events: Events,
     last_state: Option<AppState>,
     last_totals: [u64; 4],
-    /// Set while connecting at boot, until it works or the user steps in.
-    boot_retry: Option<Instant>,
+    /// Set while connecting at boot or after a failure of the adapter, until
+    /// it works or the user steps in.
+    retry_at: Option<Instant>,
 }
 
 fn lock(table: &Mutex<ProcessTable>) -> MutexGuard<'_, ProcessTable> {
@@ -86,10 +89,17 @@ pub async fn run(store: Store, mut shutdown: oneshot::Receiver<()>) -> io::Resul
     let (events, _) = broadcast::channel(256);
     let mut pipe = tokio::spawn(server::run(requests, events.clone()));
 
+    let profile = config.profile_name.clone().map(|name| {
+        let loaded = store
+            .load_profile()
+            .inspect_err(|e| tracing::error!("cannot read the VPN profile: {e}"));
+        view(name, loaded.as_ref().ok())
+    });
     let connect_now = config.settings.connect_on_boot && config.profile_name.is_some();
     let mut app = App {
         store,
         config,
+        profile,
         classifier: Classifier::new(table.clone()),
         table,
         games: Games::default(),
@@ -97,7 +107,7 @@ pub async fn run(store: Store, mut shutdown: oneshot::Receiver<()>) -> io::Resul
         events,
         last_state: None,
         last_totals: [0; 4],
-        boot_retry: connect_now.then(Instant::now),
+        retry_at: connect_now.then(Instant::now),
     };
     app.rescan().await;
 
@@ -109,7 +119,12 @@ pub async fn run(store: Store, mut shutdown: oneshot::Receiver<()>) -> io::Resul
             _ = &mut shutdown => break Ok(()),
             end = &mut pipe => break end.map_err(io::Error::other).flatten(),
             Some(r) = request_rx.recv() => app.on_request(r).await,
-            Some(e) = process_rx.recv() => app.on_process(e),
+            Some(e) = process_rx.recv() => {
+                app.on_process(e);
+                // The tick publishes the outcome; starting a game creates
+                // dozens of processes and each state costs a full pass.
+                continue;
+            }
             Some(()) = route_rx.recv() => app.on_routes().await,
             done = app.attempt() => app.on_connected(done).await,
             _ = tick.tick() => {
@@ -162,7 +177,7 @@ impl App {
         self.last_totals = [0; 4];
         self.vpn = match result {
             Ok(active) => {
-                self.boot_retry = None;
+                self.retry_at = None;
                 Vpn::On {
                     active: Box::new(active),
                     since: unix_now(),
@@ -172,8 +187,8 @@ impl App {
             }
             Err(e) => {
                 tracing::error!("connect: {e}");
-                if self.boot_retry.is_some() {
-                    self.boot_retry = Some(Instant::now() + BOOT_RETRY);
+                if self.retry_at.is_some() {
+                    self.retry_at = Some(Instant::now() + RETRY);
                 }
                 Vpn::Failed(e.to_string())
             }
@@ -223,6 +238,9 @@ impl App {
         };
         if let Err(e) = result {
             tracing::warn!("changing the physical interface: {e}");
+            if let Vpn::On { online, .. } = &mut self.vpn {
+                *online = false;
+            }
         }
     }
 
@@ -237,14 +255,26 @@ impl App {
         }
         self.games.track(&lock(&self.table), &self.config.groups);
 
+        if let Vpn::On { active, .. } | Vpn::Games(active) = &self.vpn
+            && !active.engine.is_alive()
+        {
+            tracing::error!("the network adapter has failed");
+            let reconnect = matches!(self.vpn, Vpn::On { .. });
+            self.disconnect().await;
+            self.vpn = Vpn::Failed("Сетевой адаптер перестал работать".into());
+            self.retry_at = reconnect.then(Instant::now);
+        }
+        if matches!(self.vpn, Vpn::On { online: false, .. }) {
+            self.on_routes().await;
+        }
         if matches!(self.vpn, Vpn::Games(_)) && !self.any_direct() {
             self.disconnect().await;
         }
-        if self.boot_retry.is_some_and(|t| t <= Instant::now())
+        if self.retry_at.is_some_and(|t| t <= Instant::now())
             && matches!(self.vpn, Vpn::Off | Vpn::Failed(_))
             && let Err(e) = self.connect().await
         {
-            self.boot_retry = None;
+            self.retry_at = None;
             self.vpn = Vpn::Failed(e);
         }
         self.measure();
@@ -373,11 +403,11 @@ impl App {
         match msg {
             ClientMsg::Hello { .. } => Ok(()),
             ClientMsg::Connect => {
-                self.boot_retry = None;
+                self.retry_at = None;
                 self.connect().await
             }
             ClientMsg::Disconnect { mode } => {
-                self.boot_retry = None;
+                self.retry_at = None;
                 match mode {
                     DisconnectMode::Now => self.disconnect().await,
                     DisconnectMode::AfterGames => self.disconnect_after_games().await,
@@ -386,21 +416,24 @@ impl App {
             }
             ClientMsg::ImportProfile { name, text } => {
                 self.require_off("Сначала отключите VPN, затем замените профиль")?;
-                wgconf::parse(&text).map_err(|e| e.to_string())?;
+                let parsed = wgconf::parse(&text).map_err(|e| e.to_string())?;
                 self.store
                     .save_profile(&text)
                     .map_err(|e| format!("Не удалось сохранить профиль: {e}"))?;
-                self.config.profile_name = Some(clean_name(&name));
+                let name = clean_name(&name);
+                self.profile = Some(view(name.clone(), Some(&parsed)));
+                self.config.profile_name = Some(name);
                 self.vpn = Vpn::Off;
                 self.save()
             }
             ClientMsg::RemoveProfile => {
-                self.boot_retry = None;
+                self.retry_at = None;
                 self.disconnect().await;
                 self.store
                     .remove_profile()
                     .map_err(|e| format!("Не удалось удалить профиль: {e}"))?;
                 self.config.profile_name = None;
+                self.profile = None;
                 self.save()
             }
             ClientMsg::AddExe { path } => self.add(games::group_for_exe(&path)),
@@ -555,12 +588,18 @@ impl App {
         let table = lock(&self.table);
         let pending = table.groups_pending_restart();
         let direct = table.direct_groups();
+        let mut pids = table.group_pids();
+        // Map order is random; the state must compare equal when unchanged.
+        pids.values_mut().for_each(|p| p.sort());
         let groups: Vec<GroupView> = self
             .config
             .groups
             .iter()
             .map(|g| GroupView {
-                pids: table.group_pids(&g.id).iter().map(|k| k.pid).collect(),
+                pids: pids
+                    .get(&g.id)
+                    .map(|keys| keys.iter().map(|k| k.pid).collect())
+                    .unwrap_or_default(),
                 direct: adapter && direct.contains(&g.id),
                 pending_restart: routing && pending.contains(&g.id),
                 verified: match &g.source {
@@ -584,11 +623,7 @@ impl App {
             .collect();
         AppState {
             connection,
-            profile: self.config.profile_name.clone().map(|name| ProfileView {
-                name,
-                endpoint: String::new(),
-                ipv6: false,
-            }),
+            profile: self.profile.clone(),
             groups,
             library: self
                 .games
@@ -608,6 +643,16 @@ fn clean_name(name: &str) -> String {
     match name.trim() {
         "" => "VPN".into(),
         n => n.into(),
+    }
+}
+
+fn view(name: String, config: Option<&wgconf::TunnelConfig>) -> ProfileView {
+    ProfileView {
+        name,
+        endpoint: config
+            .map(|c| format!("{}:{}", c.endpoint.host, c.endpoint.port))
+            .unwrap_or_default(),
+        ipv6: config.is_some_and(|c| c.ipv6),
     }
 }
 

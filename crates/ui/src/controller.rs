@@ -94,6 +94,13 @@ impl Controller {
             }
             BackendEvent::Msg(ServerMsg::Traffic(t)) => self.render_traffic(t),
             BackendEvent::Msg(ServerMsg::Offer(o)) => {
+                // The service repeats open offers when it resends its state.
+                let same = |x: &Offer| x.id == o.id;
+                if self.offers.borrow().iter().any(same)
+                    || self.showing.borrow().as_ref().is_some_and(same)
+                {
+                    return;
+                }
                 self.offers.borrow_mut().push_back(o);
                 self.pump_offers();
             }

@@ -80,7 +80,8 @@ impl Active {
             .allow_tun(luid)
             .map_err(context("Не удалось включить защиту"))?;
 
-        set_up_adapter(luid, &config).map_err(context("Не удалось настроить адаптер"))?;
+        tokio::task::block_in_place(|| set_up_adapter(luid, &config))
+            .map_err(context("Не удалось настроить адаптер"))?;
         let rule = add_firewall_rule(exe, config.ipv6)
             .await
             .map_err(context("Не удалось настроить брандмауэр"))?;
@@ -94,8 +95,18 @@ impl Active {
             physical,
             ipv6: config.ipv6,
         };
-        active
-            .engine
+        match active.open_tunnel(&config).await {
+            Ok(()) => Ok(active),
+            Err(e) => {
+                active.stop().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Moves traffic into the tunnel once the server has answered.
+    async fn open_tunnel(&self, config: &TunnelConfig) -> io::Result<()> {
+        self.engine
             .handshake(HANDSHAKE_TIMEOUT)
             .await
             .map_err(|e| {
@@ -106,7 +117,7 @@ impl Active {
                 )
             })?;
 
-        // Traffic moves into the tunnel only now that it works.
+        let luid = self.tun.luid();
         let network = || {
             netif::set_dns(luid, &config.dns, false)?;
             if config.ipv6 {
@@ -117,8 +128,7 @@ impl Active {
             }
             Ok(())
         };
-        network().map_err(context("Не удалось направить трафик в VPN"))?;
-        Ok(active)
+        network().map_err(context("Не удалось направить трафик в VPN"))
     }
 
     /// Reacts to a change of Wi-Fi, Ethernet or similar. Returns whether there
@@ -127,8 +137,10 @@ impl Active {
         let now = netif::physical(Some(self.tun.luid()))?;
         if now != self.physical {
             tracing::info!("physical interface changed: {now:?}");
-            self.physical = now;
+            // After a failure the next call must try again.
+            self.physical = Physical::default();
             self.engine.set_physical(now).await?;
+            self.physical = now;
         }
         Ok(now != Physical::default())
     }
@@ -139,6 +151,12 @@ impl Active {
         let luid = self.tun.luid();
         for net in defaults(self.ipv6) {
             netif::add_route(luid, net, LAST_RESORT_METRIC)?;
+        }
+        // Most games do not bind their UDP socket to an address, so Windows
+        // picks the interface for every packet. Without these routes a running
+        // match would move to another adapter and the server would lose it.
+        for ip in self.engine.direct_udp_remotes() {
+            netif::add_route(luid, ip.into(), 0)?;
         }
         for net in halves(self.ipv6) {
             netif::delete_route(luid, net)?;

@@ -5,7 +5,7 @@ use std::mem::size_of;
 
 use vpn_core::process::{ProcessKey, ProcessStart};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, STILL_ACTIVE};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -13,8 +13,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -34,7 +34,15 @@ fn open(pid: u32) -> io::Result<Owned> {
     Ok(Owned(h))
 }
 
+/// Fails for a process that has already ended. Such a process can stay
+/// visible for as long as another program holds a handle to it.
 fn creation_time(h: &Owned) -> io::Result<u64> {
+    let mut code = 0;
+    // SAFETY: valid handle and output pointer.
+    unsafe { GetExitCodeProcess(h.0, &mut code) }?;
+    if code != STILL_ACTIVE.0 as u32 {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
     // SAFETY: valid handle and output pointers.
     unsafe { GetProcessTimes(h.0, &mut created, &mut exit, &mut kernel, &mut user) }?;
@@ -116,6 +124,10 @@ pub fn snapshot() -> io::Result<Vec<ProcessStart>> {
 /// Company name from the version resource. Anyone can put any text there, so
 /// it is only good for suggestions that the user confirms.
 pub fn company_name(path: &str) -> Option<String> {
+    // Opening a network path would send the computer's credentials there.
+    if !vpn_core::paths::is_local_absolute(path) {
+        return None;
+    }
     let file = crate::wide(path);
     let file = PCWSTR(file.as_ptr());
     // SAFETY: `file` is null-terminated and outlives the calls. Pointers from

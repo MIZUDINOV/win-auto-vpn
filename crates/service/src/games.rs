@@ -116,11 +116,13 @@ impl Games {
 
     /// Notes which groups are running, for matching related programs.
     pub fn track(&mut self, table: &ProcessTable, groups: &[ExclusionGroup]) {
+        let running = table.group_pids();
         for g in groups {
-            let pids = table.group_pids(&g.id);
-            if pids.is_empty() {
+            let Some(pids) = running.get(&g.id) else {
                 self.started.remove(&g.id);
-            } else if !self.started.contains_key(&g.id) {
+                continue;
+            };
+            if !self.started.contains_key(&g.id) {
                 let company = pids
                     .iter()
                     .find_map(|k| process::company_name(table.path(k.pid)?))

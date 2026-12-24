@@ -1,11 +1,12 @@
 //! Direct UDP with full-cone NAT: one outgoing socket per local socket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
@@ -22,6 +23,8 @@ const IDLE: Duration = Duration::from_secs(180);
 /// After this pause the owner is checked again before the next packet.
 const RECHECK: Duration = Duration::from_millis(500);
 const MAX_ENTRIES: usize = 8192;
+const MAX_REMOTES: usize = 256;
+const REMOTE_ACTIVE: Duration = Duration::from_secs(60);
 
 struct Entry {
     /// `None`: the owner is unknown, so the traffic belongs to the tunnel.
@@ -33,6 +36,8 @@ struct Entry {
 struct Relay {
     socket: Arc<UdpSocket>,
     reader: AbortHandle,
+    /// Recent remote addresses.
+    remotes: HashMap<IpAddr, Instant>,
 }
 
 impl Drop for Relay {
@@ -126,8 +131,13 @@ impl DirectUdp {
                 }
             }
         }
-        if let Some(r) = &e.relay {
-            let _ = r.socket.try_send_to(payload, remote);
+        if let Some(r) = &mut e.relay {
+            // Not `try_send_to`: tokio refuses the first packet of a new
+            // socket because it does not know yet that the socket is writable.
+            let _ = SockRef::from(&*r.socket).send_to(payload, &remote.into());
+            if r.remotes.len() < MAX_REMOTES || r.remotes.contains_key(&remote.ip()) {
+                r.remotes.insert(remote.ip(), e.last);
+            }
         }
     }
 
@@ -170,6 +180,7 @@ impl DirectUdp {
         Ok(Relay {
             socket,
             reader: reader.abort_handle(),
+            remotes: HashMap::new(),
         })
     }
 
@@ -199,6 +210,17 @@ impl DirectUdp {
                 }
             }
         }
+    }
+
+    /// Addresses that direct programs have been talking to lately.
+    pub fn active_remotes(&self) -> HashSet<IpAddr> {
+        self.lock()
+            .values()
+            .filter_map(|e| e.relay.as_ref())
+            .flat_map(|r| &r.remotes)
+            .filter(|(_, t)| t.elapsed() < REMOTE_ACTIVE)
+            .map(|(ip, _)| *ip)
+            .collect()
     }
 
     /// Closes outgoing sockets after a change of the physical interface; they

@@ -161,15 +161,21 @@ impl ProcessTable {
         pending
     }
 
-    /// PIDs belonging to a group, either already or after a restart.
-    pub fn group_pids(&self, group: &str) -> Vec<ProcessKey> {
-        self.live()
-            .filter(|e| {
-                e.pinned.group.as_deref() == Some(group)
-                    || self.policy.decide(e.path.as_deref(), None).group.as_deref() == Some(group)
-            })
-            .map(|e| e.key)
-            .collect()
+    /// Running processes of each group, either already or after a restart.
+    pub fn group_pids(&self) -> HashMap<String, Vec<ProcessKey>> {
+        let mut groups: HashMap<String, Vec<ProcessKey>> = HashMap::new();
+        for e in self.live() {
+            let now = self.policy.decide(e.path.as_deref(), None).group;
+            if let Some(g) = &e.pinned.group
+                && now.as_ref() != Some(g)
+            {
+                groups.entry(g.clone()).or_default().push(e.key);
+            }
+            if let Some(g) = now {
+                groups.entry(g).or_default().push(e.key);
+            }
+        }
+        groups
     }
 
     fn live(&self) -> impl Iterator<Item = &Entry> {

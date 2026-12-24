@@ -1,12 +1,14 @@
 //! Installed games from the manifests of Steam and Epic Games.
 //!
 //! These files are writable by ordinary users, so their contents are only
-//! suggestions; rules made from them are validated like any other input.
+//! suggestions; rules made from them are validated like any other input. Only
+//! local paths are opened: a network path would leak the computer's credentials.
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use vpn_core::games::{InstalledGame, Store};
+use vpn_core::paths::is_local_absolute;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::w;
@@ -76,6 +78,7 @@ fn steam() -> Vec<InstalledGame> {
         apps.extend(
             vdf_values(&text, "path")
                 .into_iter()
+                .filter(|p| is_local_absolute(p))
                 .map(|p| PathBuf::from(p).join("steamapps")),
         );
     }
@@ -136,7 +139,9 @@ fn epic() -> Vec<InstalledGame> {
         .iter()
         .filter_map(|f| serde_json::from_str::<EpicManifest>(&read(f)?).ok())
         .filter(|m| m.app_categories.is_empty() || m.app_categories.iter().any(|c| c == "games"))
-        .filter(|m| Path::new(&m.install_location).is_dir())
+        .filter(|m| {
+            is_local_absolute(&m.install_location) && Path::new(&m.install_location).is_dir()
+        })
         .map(|m| InstalledGame {
             store: Store::Epic,
             name: m.display_name,
