@@ -5892,6 +5892,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vpn-lab"
+version = "0.1.0"
+dependencies = [
+ "socket2",
+ "tokio",
+ "vpn-ipc",
+]
+
+[[package]]
 name = "vpn-platform"
 version = "0.1.0"
 dependencies = [

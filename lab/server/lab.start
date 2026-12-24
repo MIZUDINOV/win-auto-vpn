@@ -1,0 +1,20 @@
+#!/bin/sh
+# Runs once at boot of the lab server. The machine has no internet access.
+exec >/dev/console 2>&1
+modprobe hv_netvsc 2>/dev/null
+modprobe wireguard
+apk add --no-network --allow-untrusted --repositories-file /dev/null /opt/lab/apks/*.apk >/dev/null || echo "LAB: packages failed"
+ip link set lo up
+for a in 203.0.113.10/32 203.0.113.11/32; do ip addr add $a dev lo; done
+for a in 2001:db8::10/128 2001:db8::11/128; do ip -6 addr add $a dev lo; done
+ip link set eth0 up
+ip addr add 10.99.0.1/24 dev eth0
+ip -6 addr add fd99::1/64 dev eth0 nodad
+ip link add wg0 type wireguard
+wg setconf wg0 /opt/lab/server.conf
+wg addconf wg0 /opt/lab/peer.conf
+ip link set wg0 mtu 1420 up
+ip addr add 10.8.0.1/24 dev wg0
+ip -6 addr add fd08::1/64 dev wg0 nodad
+sleep 1
+nohup python3 -u /opt/lab/server.py >/dev/console 2>&1 &
