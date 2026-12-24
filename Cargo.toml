@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core"]
+members = ["crates/core", "crates/ipc", "crates/ui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,3 +18,7 @@ undocumented_unsafe_blocks = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Smaller debug info keeps edit-build cycles short.
+[profile.dev]
+debug = "line-tables-only"

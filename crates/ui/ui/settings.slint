@@ -1,0 +1,77 @@
+import { ScrollView, AboutSlint } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { App } from "model.slint";
+import { Btn, Card, Label, Note, SectionTitle, SettingRow } from "widgets.slint";
+
+export component SettingsPage inherits VerticalLayout {
+    padding: 16px;
+    ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: start;
+            spacing: 8px;
+            padding-right: 12px;
+
+            SectionTitle { text: "VPN-профиль"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Label { text: App.has-profile ? App.profile-name : "Профиль не добавлен"; }
+                        Note { text: App.has-profile ? App.profile-endpoint : "Подойдёт файл .conf для WireGuard."; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Btn { text: App.has-profile ? "Заменить" : "Импортировать .conf"; primary: !App.has-profile; clicked => { App.import-profile(); } }
+                        if App.has-profile: Btn { text: "Удалить"; danger: true; clicked => { App.remove-profile(); } }
+                    }
+                }
+            }
+
+            SectionTitle { text: "Подключение"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 14px;
+                    SettingRow {
+                        title: "Подключаться при запуске Windows";
+                        note: "VPN включится до входа в систему.";
+                        checked: App.connect-on-boot;
+                        toggled(v) => { App.set-settings(App.allow-lan, v); }
+                    }
+                    SettingRow {
+                        title: "Доступ к локальной сети";
+                        note: "Принтеры, NAS и роутер доступны мимо VPN.";
+                        checked: App.allow-lan;
+                        toggled(v) => { App.set-settings(v, App.connect-on-boot); }
+                    }
+                }
+            }
+
+            SectionTitle { text: "Не предлагать исключение"; }
+            if App.ignored.length == 0: Note { text: "Здесь появятся игры, для которых вы выберете «Не спрашивать»."; }
+            for path in App.ignored: Card {
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    Note { text: path; wrap: char-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                    VerticalLayout { alignment: center; Btn { text: "Спрашивать"; clicked => { App.unignore(path); } } }
+                }
+            }
+
+            SectionTitle { text: "О программе"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Label { text: "Версия " + App.version; }
+                    // Attribution required by the Slint royalty-free licence.
+                    AboutSlint { min-height: 90px; }
+                }
+            }
+        }
+    }
+}

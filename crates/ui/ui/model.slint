@@ -1,0 +1,73 @@
+export enum Phase { off, connecting, on, reconnecting, disconnecting, waiting, error, no-service, no-profile }
+
+export struct GameItem {
+    id: string,
+    name: string,
+    status: string,
+    enabled: bool,
+    pending: bool,
+    direct: bool,
+    running: bool,
+    verified: bool,
+}
+
+export struct MemberItem { path: string, role: string }
+export struct FoundItem { name: string, store: string, dir: string }
+
+export global App {
+    in property <Phase> phase: no-service;
+    in property <string> error-text;
+    in property <string> uptime;
+    in property <string> profile-name;
+    in property <string> profile-endpoint;
+    in property <bool> has-profile;
+    in property <string> tunnel-down: "0 Б/с";
+    in property <string> tunnel-up: "0 Б/с";
+    in property <string> direct-down: "0 Б/с";
+    in property <string> direct-up: "0 Б/с";
+
+    in property <[GameItem]> games;
+    in property <int> game-count;
+    in property <int> pending-count;
+    in property <[FoundItem]> found;
+    in-out property <string> search;
+
+    // Group opened in the details view; empty id means the list.
+    in-out property <string> open-id;
+    in property <GameItem> open-game;
+    in property <[MemberItem]> members;
+    in property <[string]> candidates;
+
+    in property <[string]> ignored;
+    in property <bool> allow-lan;
+    in property <bool> connect-on-boot;
+    in property <string> version;
+
+    in-out property <int> page: 0;
+    in-out property <string> toast;
+    in-out property <bool> ask-disconnect;
+    in-out property <string> ask-restart-id;
+    in-out property <string> ask-restart-name;
+
+    in property <bool> demo;
+    in property <[string]> demo-scenes;
+
+    callback toggle-connection();
+    callback disconnect(/* after-games */ bool);
+    callback import-profile();
+    callback remove-profile();
+    callback add-exe();
+    callback add-found(string);
+    callback rescan();
+    callback set-enabled(string, bool);
+    callback remove-game(string);
+    callback open(string);
+    callback answer-candidate(string, string, bool);
+    callback restart(string);
+    callback unignore(string);
+    callback set-settings(/* lan */ bool, /* boot */ bool);
+    callback search-changed();
+    callback demo-scene(int);
+    callback demo-offer();
+    callback demo-theme();
+}

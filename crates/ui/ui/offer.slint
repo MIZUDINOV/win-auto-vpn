@@ -1,0 +1,55 @@
+import { Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Btn, Note } from "widgets.slint";
+
+export component OfferWindow inherits Window {
+    public function set-dark(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    in property <string> game;
+    in-out property <bool> confirm;
+    callback exclude();
+    callback restart();
+    callback no();
+    callback never();
+
+    title: "VPN: предложение для игры";
+    no-frame: true;
+    always-on-top: true;
+    background: Theme.surface;
+    width: 360px;
+    height: layout.preferred-height;
+    default-font-family: "Segoe UI";
+
+    Rectangle { border-width: 1px; border-color: Theme.line; }
+    layout := VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text {
+            text: root.confirm ? "Закрыть игру сейчас?" : "Пускать «" + root.game + "» мимо VPN?";
+            color: Theme.text;
+            font-size: 15px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        Note {
+            text: root.confirm
+                ? "За выход из матча бывает штраф. После закрытия запустите игру снова."
+                : "Игра увидит ваш обычный IP-адрес. Сейчас она идёт через VPN, изменение подействует после её перезапуска.";
+            font-size: 13px;
+        }
+        if !root.confirm: VerticalLayout {
+            spacing: 8px;
+            Btn { text: "При следующем запуске"; primary: true; clicked => { root.exclude(); } }
+            Btn { text: "Перезапустить сейчас"; clicked => { root.confirm = true; } }
+            HorizontalLayout {
+                spacing: 8px;
+                Btn { horizontal-stretch: 1; text: "Нет"; clicked => { root.no(); } }
+                Btn { horizontal-stretch: 1; text: "Не спрашивать"; clicked => { root.never(); } }
+            }
+        }
+        if root.confirm: HorizontalLayout {
+            spacing: 8px;
+            Btn { horizontal-stretch: 1; text: "Назад"; clicked => { root.confirm = false; } }
+            Btn { horizontal-stretch: 1; text: "Закрыть игру"; danger: true; clicked => { root.restart(); } }
+        }
+    }
+}

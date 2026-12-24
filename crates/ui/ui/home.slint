@@ -1,0 +1,133 @@
+import { Theme } from "theme.slint";
+import { App, Phase } from "model.slint";
+import { Btn, Card, Label, Note } from "widgets.slint";
+
+component Lane inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> down;
+    in property <string> up;
+    in property <color> tint;
+    in property <bool> active;
+    padding: 12px;
+    spacing: 10px;
+    VerticalLayout {
+        alignment: center;
+        Rectangle { width: 4px; height: 22px; border-radius: 2px; background: active ? tint : Theme.line; }
+    }
+    Label { text: title; horizontal-stretch: 1; }
+    Text { text: "↓ " + down; color: active ? Theme.text : Theme.muted; font-size: 13px; vertical-alignment: center; }
+    Text { text: "↑ " + up; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+}
+
+export component HomePage inherits VerticalLayout {
+    property <bool> live: App.phase == Phase.on || App.phase == Phase.waiting;
+    property <bool> busy: App.phase == Phase.connecting || App.phase == Phase.reconnecting || App.phase == Phase.disconnecting;
+    property <color> tint: App.phase == Phase.on ? Theme.tunnel
+        : App.phase == Phase.waiting ? Theme.direct
+        : App.phase == Phase.error ? Theme.danger : Theme.muted;
+    property <string> headline: App.phase == Phase.on ? "Защищено"
+        : App.phase == Phase.connecting ? "Подключение…"
+        : App.phase == Phase.reconnecting ? "Восстанавливаем связь…"
+        : App.phase == Phase.disconnecting ? "Отключение…"
+        : App.phase == Phase.waiting ? "VPN выключен"
+        : App.phase == Phase.error ? "Не удалось подключиться"
+        : App.phase == Phase.no-service ? "Служба не запущена"
+        : App.phase == Phase.no-profile ? "Нужен профиль" : "Не подключено";
+    property <string> details: App.phase == Phase.on ? App.profile-name + " · " + App.uptime
+        : App.phase == Phase.reconnecting ? "Трафик заблокирован, чтобы не было утечек"
+        : App.phase == Phase.waiting ? "Прямые соединения игр сохранятся до выхода из них"
+        : App.phase == Phase.error ? App.error-text
+        : App.phase == Phase.no-service ? "Перезапустите компьютер или переустановите программу"
+        : App.phase == Phase.no-profile ? "Импортируйте файл .conf от вашего VPN-сервера"
+        : App.phase == Phase.off ? "Трафик идёт напрямую, минуя VPN" : App.profile-name;
+    property <bool> can-toggle: App.phase != Phase.no-service && App.phase != Phase.no-profile && App.phase != Phase.disconnecting;
+
+    padding: 16px;
+    spacing: 14px;
+
+    Rectangle { vertical-stretch: 1; min-height: 4px; }
+
+    HorizontalLayout {
+        alignment: center;
+        power := Rectangle {
+            width: 136px;
+            height: 136px;
+            border-radius: 68px;
+            background: Theme.surface;
+            border-width: focus.has-focus ? 6px : 4px;
+            border-color: root.tint;
+            opacity: root.can-toggle ? 1 : 0.5;
+            animate border-color { duration: 200ms; }
+
+            accessible-role: button;
+            accessible-label: App.phase == Phase.on || root.busy ? "Отключить VPN" : "Подключить VPN";
+            accessible-enabled: root.can-toggle;
+            accessible-action-default => { if (root.can-toggle) { App.toggle-connection(); } }
+
+            Path {
+                width: 52px;
+                height: 52px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                stroke: root.tint;
+                stroke-width: 4px;
+                commands: "M12 3 L12 12 M6.3 6.8 A8 8 0 1 0 17.7 6.8";
+            }
+            touch := TouchArea {
+                enabled: root.can-toggle;
+                mouse-cursor: pointer;
+                clicked => { App.toggle-connection(); }
+            }
+            focus := FocusScope {
+                enabled: root.can-toggle;
+                focus-on-click: false;
+                key-pressed(e) => {
+                    if (e.text == " " || e.text == Key.Return) { App.toggle-connection(); return accept; }
+                    reject
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        Text { text: root.headline; color: Theme.text; font-size: 21px; font-weight: 600; horizontal-alignment: center; }
+        Note { text: root.details; horizontal-alignment: center; font-size: 13px; }
+    }
+
+    if App.phase == Phase.no-profile: HorizontalLayout {
+        alignment: center;
+        Btn { text: "Импортировать .conf"; primary: true; clicked => { App.import-profile(); } }
+    }
+
+    Rectangle { vertical-stretch: 1; min-height: 4px; }
+
+    Card {
+        VerticalLayout {
+            Lane { title: "Через VPN"; down: App.tunnel-down; up: App.tunnel-up; tint: Theme.tunnel; active: App.phase == Phase.on; }
+            Rectangle { height: 1px; background: Theme.line; }
+            Lane { title: "Напрямую"; down: App.direct-down; up: App.direct-up; tint: Theme.direct; active: root.live; }
+        }
+    }
+
+    Card {
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Label { text: App.game-count == 0 ? "Игр в исключениях нет" : "Игр в исключениях: " + App.game-count; }
+                Note {
+                    text: App.pending-count > 0 ? "Ждут перезапуска: " + App.pending-count
+                        : "Они подключаются напрямую, без VPN";
+                    color: App.pending-count > 0 ? Theme.direct : Theme.muted;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Btn { text: App.game-count == 0 ? "Добавить" : "Открыть"; clicked => { App.open-id = ""; App.page = 1; } }
+            }
+        }
+    }
+}

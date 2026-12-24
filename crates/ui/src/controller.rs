@@ -1,0 +1,577 @@
+//! Turns service state into view models and user actions into messages.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use slint::{ComponentHandle, ModelRc, PhysicalPosition, SharedString, Timer, TimerMode, VecModel};
+use vpn_core::games::Store;
+use vpn_core::{ExeRule, Matcher, Role, wgconf};
+use vpn_ipc::*;
+
+use crate::backend::{Backend, BackendEvent};
+use crate::tray::{Tint, Tray, TrayAction};
+use crate::{App, FoundItem, GameItem, MainWindow, MemberItem, OfferWindow, Phase, win};
+
+/// Gap between the popup and the screen edge, in logical pixels.
+const OFFER_MARGIN: f32 = 16.0;
+
+pub struct Controller {
+    window: MainWindow,
+    /// Created anew for every offer: only the first show of a window can be
+    /// made without taking the focus.
+    offer_window: RefCell<Option<OfferWindow>>,
+    backend: Box<dyn Backend>,
+    tray: RefCell<Option<Tray>>,
+    /// `None` while the service is unreachable.
+    state: RefCell<Option<AppState>>,
+    offers: RefCell<VecDeque<Offer>>,
+    showing: RefCell<Option<Offer>>,
+    toast_timer: Timer,
+    tick: Timer,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Rc<Controller>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the controller on the UI thread, from any thread.
+pub fn post(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let current = CURRENT.with(|c| c.borrow().clone());
+        if let Some(c) = current {
+            f(&c);
+        }
+    });
+}
+
+impl Controller {
+    pub fn start(window: MainWindow, backend: Box<dyn Backend>, tray: Option<Tray>) -> Rc<Self> {
+        let c = Rc::new(Self {
+            window,
+            offer_window: RefCell::default(),
+            backend,
+            tray: RefCell::new(tray),
+            state: RefCell::new(None),
+            offers: RefCell::default(),
+            showing: RefCell::default(),
+            toast_timer: Timer::default(),
+            tick: Timer::default(),
+        });
+        CURRENT.with(|slot| *slot.borrow_mut() = Some(c.clone()));
+        c.bind();
+        c.render();
+        let weak = Rc::downgrade(&c);
+        c.tick
+            .start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                if let Some(c) = weak.upgrade() {
+                    c.render_uptime();
+                    c.pump_offers();
+                }
+            });
+        c
+    }
+
+    /// Breaks the reference cycle kept alive by the thread-local.
+    pub fn stop() {
+        CURRENT.with(|c| c.borrow_mut().take());
+    }
+
+    pub fn on_event(self: &Rc<Self>, event: BackendEvent) {
+        match event {
+            BackendEvent::Down => {
+                *self.state.borrow_mut() = None;
+                self.offers.borrow_mut().clear();
+                self.hide_offer();
+                self.render_traffic(Traffic::default());
+                self.render();
+            }
+            BackendEvent::Msg(ServerMsg::Hello { .. }) => {}
+            BackendEvent::Msg(ServerMsg::State(s)) => {
+                *self.state.borrow_mut() = Some(*s);
+                self.render();
+            }
+            BackendEvent::Msg(ServerMsg::Traffic(t)) => self.render_traffic(t),
+            BackendEvent::Msg(ServerMsg::Offer(o)) => {
+                self.offers.borrow_mut().push_back(o);
+                self.pump_offers();
+            }
+            BackendEvent::Msg(ServerMsg::OfferClosed { offer }) => {
+                self.offers.borrow_mut().retain(|o| o.id != offer);
+                if self
+                    .showing
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|o| o.id == offer)
+                {
+                    self.hide_offer();
+                }
+            }
+            BackendEvent::Msg(ServerMsg::Error { text }) => self.toast(&text),
+        }
+    }
+
+    pub fn on_tray(&self, action: TrayAction) {
+        match action {
+            TrayAction::Open => self.open_window(),
+            TrayAction::Toggle => self.toggle_connection(),
+            TrayAction::Quit => {
+                let _ = slint::quit_event_loop();
+            }
+        }
+    }
+
+    fn open_window(&self) {
+        let _ = self.window.show();
+        self.window.window().set_minimized(false);
+    }
+
+    fn app(&self) -> App<'_> {
+        self.window.global::<App>()
+    }
+
+    fn bind(self: &Rc<Self>) {
+        /// Registers a callback that holds the controller weakly.
+        macro_rules! on {
+            ($target:expr, $method:ident, |$c:ident $(, $arg:ident)*| $body:expr) => {{
+                let weak = Rc::downgrade(self);
+                $target.$method(move |$($arg),*| {
+                    if let Some($c) = weak.upgrade() { $body; }
+                });
+            }};
+        }
+        let app = self.app();
+        on!(app, on_toggle_connection, |c| c.toggle_connection());
+        on!(app, on_disconnect, |c, after| c.send(
+            ClientMsg::Disconnect {
+                mode: if after {
+                    DisconnectMode::AfterGames
+                } else {
+                    DisconnectMode::Now
+                },
+            }
+        ));
+        on!(app, on_import_profile, |c| c.import_profile());
+        on!(app, on_remove_profile, |c| c.send(ClientMsg::RemoveProfile));
+        on!(app, on_add_exe, |c| c.add_exe());
+        on!(app, on_add_found, |c, dir| c
+            .send(ClientMsg::AddLibraryGame { dir: dir.into() }));
+        on!(app, on_rescan, |c| c.send(ClientMsg::RescanLibrary));
+        on!(app, on_set_enabled, |c, id, enabled| {
+            c.send(ClientMsg::SetGroupEnabled {
+                id: id.into(),
+                enabled,
+            })
+        });
+        on!(app, on_remove_game, |c, id| {
+            c.app().set_open_id("".into());
+            c.send(ClientMsg::RemoveGroup { id: id.into() })
+        });
+        on!(app, on_open, |c, id| {
+            c.app().set_open_id(id);
+            c.render()
+        });
+        on!(app, on_answer_candidate, |c, group, path, accept| {
+            c.send(ClientMsg::AnswerCandidate {
+                group: group.into(),
+                path: path.into(),
+                accept,
+            })
+        });
+        on!(app, on_restart, |c, id| c.close_group(&id));
+        on!(app, on_unignore, |c, path| c
+            .send(ClientMsg::Unignore { path: path.into() }));
+        on!(app, on_set_settings, |c, allow_lan, connect_on_boot| {
+            c.send(ClientMsg::SetSettings(Settings {
+                allow_lan,
+                connect_on_boot,
+            }))
+        });
+        on!(app, on_search_changed, |c| c.render());
+        on!(app, on_demo_scene, |c, i| c
+            .backend
+            .scene(usize::try_from(i).unwrap_or(0)));
+        on!(app, on_demo_offer, |c| c.backend.demo_offer());
+        on!(app, on_demo_theme, |c| c.window.invoke_toggle_theme());
+    }
+
+    fn send(&self, msg: ClientMsg) {
+        self.backend.send(msg);
+    }
+
+    // --- actions ---------------------------------------------------------
+
+    fn toggle_connection(&self) {
+        let (msg, ask) = match &*self.state.borrow() {
+            None => return,
+            Some(s) => match s.connection {
+                Connection::Disconnected | Connection::Error { .. } if s.profile.is_none() => {
+                    return;
+                }
+                Connection::Disconnected
+                | Connection::Error { .. }
+                | Connection::WaitingForGames => (ClientMsg::Connect, false),
+                Connection::Disconnecting => return,
+                _ => (
+                    ClientMsg::Disconnect {
+                        mode: DisconnectMode::Now,
+                    },
+                    s.groups.iter().any(|g| g.direct),
+                ),
+            },
+        };
+        if ask {
+            self.app().set_ask_disconnect(true);
+            self.open_window();
+        } else {
+            self.send(msg);
+        }
+    }
+
+    fn import_profile(&self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Профиль WireGuard")
+            .add_filter("WireGuard", &["conf"])
+            .set_parent(&self.window.window().window_handle())
+            .pick_file()
+        else {
+            return;
+        };
+        let too_large =
+            std::fs::metadata(&path).is_ok_and(|m| m.len() > wgconf::MAX_CONF_BYTES as u64);
+        if too_large {
+            return self.toast(&wgconf::ConfError::TooLarge.to_string());
+        }
+        match std::fs::read_to_string(&path) {
+            Err(_) => self.toast("Не удалось прочитать файл"),
+            // The service validates it again; this gives a faster answer.
+            Ok(text) => match wgconf::parse(&text) {
+                Err(e) => self.toast(&e.to_string()),
+                Ok(_) => {
+                    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+                    self.send(ClientMsg::ImportProfile {
+                        name: name.unwrap_or_else(|| "VPN".into()),
+                        text,
+                    });
+                }
+            },
+        }
+    }
+
+    fn add_exe(&self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Программа, которую пускать напрямую")
+            .add_filter("Программы", &["exe"])
+            .set_parent(&self.window.window().window_handle())
+            .pick_file();
+        if let Some(path) = picked {
+            self.send(ClientMsg::AddExe {
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+    }
+
+    fn close_group(&self, id: &str) {
+        let pids = self.state.borrow().as_ref().and_then(|s| {
+            let g = s.groups.iter().find(|g| g.group.id == id)?;
+            Some(g.pids.clone())
+        });
+        if let Some(pids) = pids {
+            self.backend.close_game(&pids);
+        }
+    }
+
+    // --- offers ----------------------------------------------------------
+
+    /// Shows the next offer, unless a full-screen program is running.
+    fn pump_offers(self: &Rc<Self>) {
+        if self.showing.borrow().is_some()
+            || self.offers.borrow().is_empty()
+            || win::is_full_screen()
+        {
+            return;
+        }
+        let Some(offer) = self.offers.borrow_mut().pop_front() else {
+            return;
+        };
+        if let Ok(w) = crate::as_popup(|| self.open_offer(&offer)) {
+            *self.offer_window.borrow_mut() = Some(w);
+            *self.showing.borrow_mut() = Some(offer);
+        }
+    }
+
+    fn open_offer(self: &Rc<Self>, offer: &Offer) -> Result<OfferWindow, slint::PlatformError> {
+        let w = OfferWindow::new()?;
+        w.invoke_set_dark(self.window.global::<crate::Theme>().get_dark());
+        w.set_game(offer.name.as_str().into());
+
+        let reply = |answer, close| {
+            let weak = Rc::downgrade(self);
+            move || {
+                if let Some(c) = weak.upgrade() {
+                    c.answer(answer, close);
+                }
+            }
+        };
+        w.on_exclude(reply(OfferAnswer::Exclude, false));
+        w.on_restart(reply(OfferAnswer::Exclude, true));
+        w.on_no(reply(OfferAnswer::No, false));
+        w.on_never(reply(OfferAnswer::Never, false));
+
+        w.show()?;
+        win::never_activate(w.window());
+        // Until the first event-loop turn the window reports a scale of 1.
+        place_offer(&w, win::primary_scale() / w.window().scale_factor());
+        let weak = w.as_weak();
+        Timer::single_shot(Duration::from_millis(50), move || {
+            if let Some(w) = weak.upgrade() {
+                place_offer(&w, 1.0);
+            }
+        });
+        Ok(w)
+    }
+
+    fn hide_offer(&self) {
+        *self.showing.borrow_mut() = None;
+        if let Some(w) = self.offer_window.borrow_mut().take() {
+            let _ = w.hide();
+            // This may run inside a callback of that very window.
+            Timer::single_shot(Duration::ZERO, move || drop(w));
+        }
+    }
+
+    fn answer(&self, answer: OfferAnswer, close: bool) {
+        let offer = self.showing.borrow_mut().take();
+        self.hide_offer();
+        if let Some(o) = offer {
+            self.send(ClientMsg::AnswerOffer {
+                offer: o.id,
+                answer,
+            });
+            if close {
+                self.backend.close_game(&[o.pid]);
+            }
+        }
+    }
+
+    // --- rendering -------------------------------------------------------
+
+    fn toast(&self, text: &str) {
+        self.app().set_toast(text.into());
+        let weak = self.window.as_weak();
+        self.toast_timer
+            .start(TimerMode::SingleShot, Duration::from_secs(6), move || {
+                if let Some(w) = weak.upgrade() {
+                    w.global::<App>().set_toast("".into());
+                }
+            });
+    }
+
+    fn render(&self) {
+        let app = self.app();
+        let state = self.state.borrow();
+        let phase = phase(state.as_ref());
+        app.set_phase(phase);
+        self.render_tray(phase);
+
+        let empty = AppState::default();
+        let s = state.as_ref().unwrap_or(&empty);
+        if let Connection::Error { text } = &s.connection {
+            app.set_error_text(text.into());
+        }
+        // A dialog about a situation that is already over must not linger.
+        if !s.groups.iter().any(|g| g.direct) {
+            app.set_ask_disconnect(false);
+        }
+        let ask = app.get_ask_restart_id();
+        if !ask.is_empty()
+            && !s
+                .groups
+                .iter()
+                .any(|g| ask == g.group.id.as_str() && !g.pids.is_empty())
+        {
+            app.set_ask_restart_id("".into());
+        }
+
+        app.set_has_profile(s.profile.is_some());
+        let (name, endpoint) = s
+            .profile
+            .as_ref()
+            .map_or(("", ""), |p| (&p.name, &p.endpoint));
+        app.set_profile_name(name.into());
+        app.set_profile_endpoint(endpoint.into());
+        app.set_allow_lan(s.settings.allow_lan);
+        app.set_connect_on_boot(s.settings.connect_on_boot);
+
+        let query = app.get_search().trim().to_lowercase();
+        let hit = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
+        app.set_games(model(
+            s.groups
+                .iter()
+                .filter(|g| hit(&g.group.name))
+                .map(game_item),
+        ));
+        app.set_game_count(count(s.groups.iter().filter(|g| g.group.enabled).count()));
+        app.set_pending_count(count(s.groups.iter().filter(|g| g.pending_restart).count()));
+        app.set_found(model(s.library.iter().filter(|g| hit(&g.name)).map(|g| {
+            FoundItem {
+                name: g.name.as_str().into(),
+                store: match g.store {
+                    Store::Steam => "Steam",
+                    Store::Epic => "Epic Games",
+                }
+                .into(),
+                dir: g.dir.as_str().into(),
+            }
+        })));
+        app.set_ignored(model(s.ignored.iter().map(SharedString::from)));
+
+        let open = app.get_open_id();
+        match s.groups.iter().find(|g| open == g.group.id.as_str()) {
+            Some(g) => {
+                app.set_open_game(game_item(g));
+                app.set_members(model(g.group.rules.iter().map(member_item)));
+                app.set_candidates(model(g.candidates.iter().map(SharedString::from)));
+            }
+            None => app.set_open_id("".into()),
+        }
+        drop(state);
+        self.render_uptime();
+    }
+
+    fn render_uptime(&self) {
+        if let Some(AppState {
+            connection: Connection::Connected { since_unix },
+            ..
+        }) = &*self.state.borrow()
+        {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let t = now.saturating_sub(*since_unix);
+            let text = format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
+            self.app().set_uptime(text.into());
+        }
+    }
+
+    fn render_traffic(&self, t: Traffic) {
+        let app = self.app();
+        app.set_tunnel_down(rate(t.tunnel_down));
+        app.set_tunnel_up(rate(t.tunnel_up));
+        app.set_direct_down(rate(t.direct_down));
+        app.set_direct_up(rate(t.direct_up));
+    }
+
+    fn render_tray(&self, phase: Phase) {
+        if let Some(tray) = &mut *self.tray.borrow_mut() {
+            let (tint, status, toggle) = match phase {
+                Phase::On => (Tint::On, "подключено", Some("Отключить")),
+                Phase::Connecting => (Tint::Busy, "подключение", Some("Отменить")),
+                Phase::Reconnecting => (Tint::Busy, "восстановление связи", Some("Отключить")),
+                Phase::Disconnecting => (Tint::Busy, "отключение", None),
+                Phase::Waiting => (Tint::Off, "выключен, игра напрямую", Some("Подключить")),
+                Phase::Error => (Tint::Error, "ошибка", Some("Подключить")),
+                Phase::NoService => (Tint::Error, "служба не запущена", None),
+                Phase::NoProfile => (Tint::Off, "нет профиля", None),
+                Phase::Off => (Tint::Off, "не подключено", Some("Подключить")),
+            };
+            tray.update(tint, status, toggle);
+        }
+    }
+}
+
+/// Moves the popup to the bottom right corner. `correction` scales the size
+/// the window currently reports.
+fn place_offer(w: &OfferWindow, correction: f32) {
+    if let Some((right, bottom)) = win::work_area_corner() {
+        let size = w.window().size();
+        let margin = OFFER_MARGIN * w.window().scale_factor();
+        let offset = |length: u32| ((length as f32 + margin) * correction) as i32;
+        w.window().set_position(PhysicalPosition::new(
+            right - offset(size.width),
+            bottom - offset(size.height),
+        ));
+    }
+}
+
+fn phase(state: Option<&AppState>) -> Phase {
+    let Some(s) = state else {
+        return Phase::NoService;
+    };
+    match &s.connection {
+        Connection::Connected { .. } => Phase::On,
+        Connection::Connecting => Phase::Connecting,
+        Connection::Reconnecting => Phase::Reconnecting,
+        Connection::Disconnecting => Phase::Disconnecting,
+        Connection::WaitingForGames => Phase::Waiting,
+        _ if s.profile.is_none() => Phase::NoProfile,
+        Connection::Error { .. } => Phase::Error,
+        Connection::Disconnected => Phase::Off,
+    }
+}
+
+fn game_item(g: &GroupView) -> GameItem {
+    let status = if g.pending_restart && g.group.enabled {
+        "Пойдёт напрямую после перезапуска"
+    } else if g.pending_restart {
+        "Вернётся в VPN после перезапуска"
+    } else if g.direct {
+        "Идёт напрямую"
+    } else if !g.group.enabled {
+        "Идёт через VPN"
+    } else if !g.pids.is_empty() {
+        "Запущена"
+    } else {
+        "Не запущена"
+    };
+    GameItem {
+        id: g.group.id.as_str().into(),
+        name: g.group.name.as_str().into(),
+        status: status.into(),
+        enabled: g.group.enabled,
+        pending: g.pending_restart,
+        direct: g.direct,
+        running: !g.pids.is_empty(),
+        verified: g.verified,
+    }
+}
+
+fn member_item(r: &ExeRule) -> MemberItem {
+    let role = match r.role {
+        Role::Game => "Игра",
+        Role::Launcher => "Лаунчер",
+        Role::Anticheat => "Античит",
+        Role::Voice => "Голосовой чат",
+        Role::Other => "Связанная программа",
+    };
+    let path = match &r.matcher {
+        Matcher::Dir(d) => format!("Все программы в папке {d}"),
+        Matcher::Suffix(s) => format!(r"…\{s}"),
+        Matcher::Path(p) => p.clone(),
+    };
+    MemberItem {
+        path: path.into(),
+        role: role.into(),
+    }
+}
+
+fn model<T: Clone + 'static>(items: impl Iterator<Item = T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items.collect::<Vec<_>>()))
+}
+
+fn count(n: usize) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+fn rate(bytes: u64) -> SharedString {
+    let b = bytes as f64;
+    let text = if bytes < 1_000 {
+        format!("{bytes} Б/с")
+    } else if bytes < 1_000_000 {
+        format!("{:.0} КБ/с", b / 1e3)
+    } else {
+        format!("{:.1} МБ/с", b / 1e6).replace('.', ",")
+    };
+    text.into()
+}
