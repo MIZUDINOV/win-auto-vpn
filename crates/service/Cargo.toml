@@ -1,0 +1,24 @@
+[package]
+name = "vpn-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vpn-core = { path = "../core" }
+vpn-ipc = { path = "../ipc" }
+vpn-platform = { path = "../platform" }
+vpn-engine = { path = "../engine" }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+windows-service = "0.8.1"
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
+ipnet = "2.12.3"
+serde_json = "1.0.157"
+serde = { version = "1.0.230", features = ["derive"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }

@@ -13,4 +13,6 @@ workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.24"
+tokio = { version = "1.54", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
 vpn-core = { path = "../core" }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }

@@ -1,0 +1,23 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Totals in bytes, measured on IP packets.
+#[derive(Default)]
+pub struct Stats {
+    pub tunnel_up: Counter,
+    pub tunnel_down: Counter,
+    pub direct_up: Counter,
+    pub direct_down: Counter,
+}
+
+#[derive(Default)]
+pub struct Counter(AtomicU64);
+
+impl Counter {
+    pub fn add(&self, bytes: usize) {
+        self.0.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
