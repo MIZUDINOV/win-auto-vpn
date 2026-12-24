@@ -6,7 +6,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,42 +68,37 @@ impl Active {
                 "Нет подключения к интернету",
             ));
         }
-        // Resolved before the kill switch closes ordinary DNS.
+        // The network stays as it was until the server answers, so a dead VPN
+        // blocks nobody. Only then are the kill switch and routes turned on.
         let endpoint = tokio::select! {
             r = resolve(&config, physical) => r?,
             _ = &mut cancel => return Err(cancelled()),
         };
 
         let exe = std::env::current_exe()?;
-        let kill_switch =
-            KillSwitch::enable(&exe, allow_lan).map_err(context("Не удалось включить защиту"))?;
         let tun = tokio::task::spawn_blocking(Tun::create)
             .await
             .map_err(io::Error::other)?
             .map_err(context("Не удалось создать сетевой адаптер"))?;
         let tun = Arc::new(tun);
         let luid = tun.luid();
-        kill_switch
-            .allow_tun(luid)
-            .map_err(context("Не удалось включить защиту"))?;
-
         tokio::task::block_in_place(|| set_up_adapter(luid, &config))
             .map_err(context("Не удалось настроить адаптер"))?;
-        let rule = add_firewall_rule(exe, config.ipv6)
+        let rule = add_firewall_rule(exe.clone(), config.ipv6)
             .await
             .map_err(context("Не удалось настроить брандмауэр"))?;
 
         let engine = Engine::start(tun.clone(), &config, endpoint, physical, classifier).await?;
-        let active = Self {
+        let mut active = Self {
             engine,
             tun,
             _firewall: rule,
-            kill_switch: Some(kill_switch),
+            kill_switch: None,
             physical,
             ipv6: config.ipv6,
         };
         let opened = tokio::select! {
-            r = active.open_tunnel(&config) => r,
+            r = active.open_tunnel(&config, &exe, allow_lan) => r,
             _ = &mut cancel => Err(cancelled()),
         };
         match opened {
@@ -116,7 +111,12 @@ impl Active {
     }
 
     /// Moves traffic into the tunnel once the server has answered.
-    async fn open_tunnel(&self, config: &TunnelConfig) -> io::Result<()> {
+    async fn open_tunnel(
+        &mut self,
+        config: &TunnelConfig,
+        exe: &Path,
+        allow_lan: bool,
+    ) -> io::Result<()> {
         self.engine
             .handshake(HANDSHAKE_TIMEOUT)
             .await
@@ -129,13 +129,18 @@ impl Active {
             })?;
 
         let luid = self.tun.luid();
+        // First, so that nothing slips past while the routes are changing.
+        let kill_switch = KillSwitch::enable(exe, allow_lan)
+            .and_then(|k| k.allow_tun(luid).map(|()| k))
+            .map_err(context("Не удалось включить защиту"))?;
+        self.kill_switch = Some(kill_switch);
         let network = || {
+            for net in halves(config.ipv6) {
+                netif::add_route(luid, net, 0)?;
+            }
             netif::set_dns(luid, &config.dns, false)?;
             if config.ipv6 {
                 netif::set_dns(luid, &config.dns, true)?;
-            }
-            for net in halves(config.ipv6) {
-                netif::add_route(luid, net, 0)?;
             }
             Ok(())
         };

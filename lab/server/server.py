@@ -12,6 +12,10 @@ ALT = {4: "127.0.0.1" if LOCAL else "203.0.113.11", 6: "2001:db8::11"}
 NAMES = {"vpn.lab.test": "10.99.0.1", "game.lab.test": "203.0.113.10"}
 PEER = "/opt/lab/peer.conf"
 
+lock = threading.Lock()
+seen = collections.Counter()  # Packets outside WireGuard
+outside = set()  # Names asked for outside the VPN
+
 
 def family(ip):
     return socket.AF_INET6 if ":" in ip else socket.AF_INET
@@ -96,7 +100,12 @@ def dns(ip):
                 i += 1 + q[i]
             question = q[12:i + 5]
             kind = struct.unpack("!H", q[i + 1:i + 3])[0]
-            addr = NAMES.get(".".join(labels))
+            name = ".".join(labels)
+            if ip == "10.99.0.1":
+                with lock:
+                    outside.add(name)
+            # Every check uses a name of its own, past the Windows cache.
+            addr = NAMES["game.lab.test"] if name.endswith(".game.lab.test") else NAMES.get(name)
             answer = b""
             if addr and kind == 1:
                 answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 5, 4) + socket.inet_aton(addr)
@@ -108,9 +117,6 @@ def dns(ip):
 
 
 # --- What really arrives on the wire --------------------------------------
-
-seen = collections.Counter()
-lock = threading.Lock()
 
 
 def describe(frame):
@@ -174,10 +180,14 @@ def control(conn, _peer):
         if command == "sniff-reset":
             with lock:
                 seen.clear()
+                outside.clear()
             out = "ok"
         elif command == "sniff":
             with lock:
                 out = "\n".join(f"{n} {k}" for k, n in sorted(seen.items())) or "nothing"
+        elif command == "names":
+            with lock:
+                out = "\n".join(sorted(outside)) or "nothing"
         elif command == "wg-down":  # The port closes: ICMP "unreachable".
             out = sh("ip link set wg0 down") or "ok"
         elif command == "wg-up":

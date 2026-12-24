@@ -1,7 +1,9 @@
 //! Finds the process behind a new connection and its verdict.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use vpn_core::process::ProcessStart;
 use vpn_core::{ProcessKey, ProcessTable, Verdict};
@@ -10,6 +12,9 @@ use vpn_platform::process;
 
 /// Parents to look up when a whole branch of the process tree is unknown.
 const MAX_ANCESTORS: usize = 8;
+/// Longer than Windows keeps repeating one DNS question.
+const NAME_MEMORY: Duration = Duration::from_secs(30);
+const MAX_NAMES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
@@ -20,11 +25,44 @@ pub struct Owner {
 #[derive(Clone)]
 pub struct Classifier {
     table: Arc<Mutex<ProcessTable>>,
+    /// Names that direct programs have looked up lately.
+    names: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl Classifier {
     pub fn new(table: Arc<Mutex<ProcessTable>>) -> Self {
-        Self { table }
+        Self {
+            table,
+            names: Arc::default(),
+        }
+    }
+
+    /// Remembers what a direct program asks the system resolver for. The
+    /// packet itself comes from a Windows service and does not tell.
+    pub fn on_dns_query(&self, pid: u32, name: &str) {
+        if self
+            .process(pid)
+            .is_none_or(|o| o.verdict != Verdict::Direct)
+        {
+            return;
+        }
+        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        if names.len() >= MAX_NAMES {
+            names.retain(|_, t| t.elapsed() < NAME_MEMORY);
+        }
+        if names.len() < MAX_NAMES {
+            let name = name.trim_end_matches('.').to_lowercase();
+            names.insert(name, Instant::now());
+        }
+    }
+
+    /// Whether a direct program has asked for `name` (lower case) lately.
+    pub fn is_direct_name(&self, name: &str) -> bool {
+        self.names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .is_some_and(|t| t.elapsed() < NAME_MEMORY)
     }
 
     fn lock(&self) -> MutexGuard<'_, ProcessTable> {

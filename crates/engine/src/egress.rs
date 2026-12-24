@@ -31,6 +31,14 @@ impl Egress {
         self.v6.store(p.v6.unwrap_or(0), Ordering::Relaxed);
     }
 
+    pub fn physical(&self) -> Physical {
+        let get = |slot: &AtomicU32| Some(slot.load(Ordering::Relaxed)).filter(|i| *i != 0);
+        Physical {
+            v4: get(&self.v4),
+            v6: get(&self.v6),
+        }
+    }
+
     pub fn index(&self, v6: bool) -> io::Result<u32> {
         let slot = if v6 { &self.v6 } else { &self.v4 };
         match slot.load(Ordering::Relaxed) {

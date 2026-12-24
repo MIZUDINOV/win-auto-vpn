@@ -4,6 +4,7 @@
 mod classify;
 mod direct_tcp;
 mod direct_udp;
+mod dns;
 mod egress;
 mod packet;
 mod reassembly;
@@ -31,6 +32,7 @@ pub use stats::Stats;
 
 use direct_tcp::DirectTcp;
 use direct_udp::DirectUdp;
+use dns::DirectDns;
 use egress::Egress;
 use router::Router;
 use wireguard::WireGuard;
@@ -69,10 +71,19 @@ impl Engine {
             Handle::current(),
             config.mtu.into(),
         ));
+        let dns = DirectDns::new(
+            classifier.clone(),
+            egress.clone(),
+            tun.clone(),
+            stats.clone(),
+            Handle::current(),
+            config.mtu.into(),
+        );
         let router = Arc::new(Router {
             classifier,
             tcp,
             udp,
+            dns,
             stats,
             tunnel: Box::new(wireguard.sender()),
             tunnel_on: AtomicBool::new(true),

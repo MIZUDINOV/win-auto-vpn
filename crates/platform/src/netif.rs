@@ -9,13 +9,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use ipnet::IpNet;
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, HANDLE,
+};
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
-    IpDadStatePreferred, MIB_IPPROTO_NETMGMT, RouterDiscoveryDisabled, SOCKADDR_INET, SOCKET,
-    setsockopt,
+    IpDadStatePreferred, MIB_IPPROTO_NETMGMT, RouterDiscoveryDisabled, SOCKADDR_IN, SOCKADDR_IN6,
+    SOCKADDR_INET, SOCKET, SOCKET_ADDRESS, setsockopt,
 };
 use windows::core::PWSTR;
 
@@ -236,6 +238,76 @@ pub fn set_dns(tun: u64, servers: &[IpAddr], v6: bool) -> io::Result<()> {
     unsafe {
         check(ConvertInterfaceLuidToGuid(&luid(tun), &mut guid).0)?;
         check(SetInterfaceDnsSettings(guid, &settings).0)
+    }
+}
+
+/// DNS servers of an interface other than the TUN adapter. Blocks briefly.
+/// Servers on this computer or with a link-local address are left out: a
+/// socket tied to the interface cannot reach them.
+pub fn dns_servers(p: Physical) -> io::Result<Vec<IpAddr>> {
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        // Eight-byte units keep the structures aligned.
+        buf.resize((size as usize).div_ceil(8), 0);
+        let first = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: `first` points to at least `size` writable bytes.
+        let code = unsafe {
+            GetAdaptersAddresses(u32::from(AF_UNSPEC.0), flags, None, Some(first), &mut size)
+        };
+        if code == ERROR_BUFFER_OVERFLOW.0 {
+            continue;
+        }
+        check(code)?;
+        let mut found = Vec::new();
+        let mut adapter = first.cast_const();
+        // SAFETY: the API built linked lists that end with null and point
+        // into `buf`, which is neither moved nor changed while they are read.
+        unsafe {
+            while let Some(a) = adapter.as_ref() {
+                let index = a.Anonymous1.Anonymous.IfIndex;
+                let mut dns = a.FirstDnsServerAddress.cast_const();
+                while let Some(d) = dns.as_ref() {
+                    match ip_of(&d.Address) {
+                        Some(ip @ IpAddr::V4(_)) if p.v4 == Some(index) => found.push(ip),
+                        Some(ip @ IpAddr::V6(_)) if p.v6 == Some(a.Ipv6IfIndex) => found.push(ip),
+                        _ => {}
+                    }
+                    dns = d.Next;
+                }
+                adapter = a.Next;
+            }
+        }
+        found.retain(|ip| match ip {
+            IpAddr::V4(a) => !a.is_loopback() && !a.is_unspecified(),
+            // fec0::/10 holds placeholders that Windows adds by itself.
+            IpAddr::V6(a) => {
+                !a.is_loopback() && !a.is_unicast_link_local() && a.segments()[0] & 0xffc0 != 0xfec0
+            }
+        });
+        return Ok(found);
+    }
+    Err(io::Error::other("the list of adapters keeps growing"))
+}
+
+/// # Safety
+/// `a` must be empty or point to a socket address of the length it states.
+unsafe fn ip_of(a: &SOCKET_ADDRESS) -> Option<IpAddr> {
+    if a.lpSockaddr.is_null() {
+        return None;
+    }
+    // SAFETY: guaranteed by the caller; the family tells the real type.
+    unsafe {
+        match (*a.lpSockaddr).sa_family {
+            AF_INET => Some(IpAddr::V4(
+                (*a.lpSockaddr.cast::<SOCKADDR_IN>()).sin_addr.into(),
+            )),
+            AF_INET6 => Some(IpAddr::V6(
+                (*a.lpSockaddr.cast::<SOCKADDR_IN6>()).sin6_addr.into(),
+            )),
+            _ => None,
+        }
     }
 }
 

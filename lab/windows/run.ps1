@@ -103,9 +103,21 @@ try {
     Start-Sleep 2
     Same 'Starting the service changes nothing' $before 'started.txt'
 
-    # --- Connecting and splitting ------------------------------------------
+    # --- The server is dead from the start --------------------------------------
     Step 'Import the profile' import "$lab\lab-$Mode.conf"
     Step 'Exclude the game' exclude $direct
+    [void](Control 'wg-mute')
+    $job = Start-Job { & $using:ctl connect }
+    Start-Sleep 2
+    Check 'Dead server, connecting: the excluded program works' ((Address (Run $direct probe).tcp) -eq $own) ''
+    $n = (Run $direct name 'connecting.game.lab.test').name
+    Check 'Dead server, connecting: the excluded program finds servers by name' ((Address $n) -eq $own) $n
+    $out = (Receive-Job $job -Wait -AutoRemoveJob) -join '; '
+    Check 'Dead server: connecting fails with a message' ($out -match 'error=') $out
+    Same 'Dead server: the network is as before' $before 'dead.txt'
+    [void](Control 'wg-unmute')
+
+    # --- Connecting and splitting ------------------------------------------
     Step 'Exclude the launcher' exclude $launcher
     Step 'Connect' connect
     if ((Ctl wait connected 1) -ne 'ok') { throw 'Not connected, the remaining checks make no sense' }
@@ -157,6 +169,16 @@ try {
         $out = (Receive-Job $job -Wait -AutoRemoveJob) -join '; '
         Check "$($how[0]): no answers past the VPN" ($out -notmatch [regex]::Escape($own)) ''
         Check "$($how[0]): the excluded program still works" ((Address (Run $direct probe).tcp) -eq $own) ''
+        # Names: excluded programs may ask the ordinary DNS, others may not.
+        $id = $how[0]
+        $n = (Run $direct name "$id-1.game.lab.test").name
+        Check "${id}: the excluded program finds servers by name" ((Address $n) -eq $own) $n
+        $n = (Run $launcher launch $child name "$id-2.game.lab.test").name
+        Check "${id}: so does the child of the launcher" ((Address $n) -eq $own) $n
+        $n = (Run $tunnel name "$id-secret.game.lab.test").name
+        Check "${id}: an ordinary program does not" ("$n" -like 'FAIL*') $n
+        $names = Control 'names'
+        Check "${id}: names of ordinary programs do not leak" ($names -notmatch 'secret') ($names -replace "`n", '; ')
         [void](Control $how[1])
         $job = Start-Job { 1..10 | ForEach-Object { & $using:tunnel probe --bind 0.0.0.0 } }
         Step "$($how[1]): recovers by itself" wait connected 60

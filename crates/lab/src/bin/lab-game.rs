@@ -4,7 +4,7 @@
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ const BULK: usize = 20_000_000;
 
 const HELP: &str = "\
 lab-game probe [server] [--bind IP]     one round of checks
+lab-game name HOST                      find a server by name and connect
 lab-game loop SECONDS [server]          one long session
 lab-game launch EXE ARGS...             start another program and wait
 lab-game control COMMAND [server]       command for the lab server";
@@ -32,6 +33,7 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["probe", ref rest @ ..] => probe(rest),
+        ["name", host] => by_name(host),
         ["loop", seconds, ref rest @ ..] => session(seconds, rest),
         ["launch", exe, ref rest @ ..] => launch(exe, rest),
         ["control", command, ref rest @ ..] => control(command, rest),
@@ -147,6 +149,17 @@ fn probe(rest: &[&str]) -> Result<()> {
         show("dualstack_tcp", dual_tcp(SocketAddr::new(mapped, TCP_PORT)));
         show("dualstack_udp", dual_udp(SocketAddr::new(mapped, UDP_PORT)));
     }
+    Ok(())
+}
+
+/// Most games know their servers by name.
+fn by_name(host: &str) -> Result<()> {
+    let found = (host, TCP_PORT).to_socket_addrs();
+    let r = found.map_err(Into::into).and_then(|mut all| {
+        let to = all.find(SocketAddr::is_ipv4).ok_or("no address")?;
+        line(&mut tcp(None, to)?, "hello")
+    });
+    show("name", r);
     Ok(())
 }
 

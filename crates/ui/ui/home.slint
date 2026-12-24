@@ -34,7 +34,7 @@ export component HomePage inherits VerticalLayout {
         : App.phase == Phase.no-service ? "Служба не запущена"
         : App.phase == Phase.no-profile ? "Нужен профиль" : "Не подключено";
     property <string> details: App.phase == Phase.on ? App.profile-name + " · " + App.uptime
-        : App.phase == Phase.reconnecting ? "Трафик заблокирован, чтобы не было утечек"
+        : App.phase == Phase.reconnecting ? "Исключения идут напрямую, остальное заблокировано"
         : App.phase == Phase.waiting ? "Прямые соединения игр сохранятся до выхода из них"
         : App.phase == Phase.error ? App.error-text
         : App.phase == Phase.no-service ? "Перезапустите компьютер или переустановите программу"

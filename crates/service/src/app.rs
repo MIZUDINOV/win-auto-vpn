@@ -12,7 +12,7 @@ use vpn_core::rules::{ExclusionGroup, GroupSource};
 use vpn_core::{ExeRule, Matcher, Policy, ProcessTable, Role, games, paths, profile, wgconf};
 use vpn_engine::Classifier;
 use vpn_ipc::*;
-use vpn_platform::etw::{ProcessEvent, ProcessMonitor};
+use vpn_platform::etw::{DnsMonitor, ProcessEvent, ProcessMonitor};
 use vpn_platform::netif::RouteWatch;
 use vpn_platform::{library, process};
 
@@ -86,6 +86,13 @@ pub async fn run(store: Store, mut shutdown: oneshot::Receiver<()>) -> io::Resul
     })
     .inspect_err(|e| tracing::error!("process events are unavailable: {e}"))
     .ok();
+    let classifier = Classifier::new(table.clone());
+    // Lets direct programs resolve names while the VPN is down.
+    let _dns = DnsMonitor::start({
+        let classifier = classifier.clone();
+        move |pid, name| classifier.on_dns_query(pid, name)
+    })
+    .inspect_err(|e| tracing::error!("DNS events are unavailable: {e}"));
     let (route_tx, mut route_rx) = mpsc::channel(1);
     let _routes = RouteWatch::start(move || {
         // One queued notification is enough.
@@ -106,7 +113,7 @@ pub async fn run(store: Store, mut shutdown: oneshot::Receiver<()>) -> io::Resul
         store,
         config,
         profile,
-        classifier: Classifier::new(table.clone()),
+        classifier,
         table,
         games: Games::default(),
         vpn: Vpn::Off,

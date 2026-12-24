@@ -1,4 +1,4 @@
-//! Process start and exit events from the kernel's ETW provider.
+//! ETW events: process start and exit, and which process asks for which name.
 //!
 //! Events arrive with up to about a second of delay, so connection routing
 //! never waits for them: it queries unknown processes directly.
@@ -7,7 +7,7 @@ use std::io;
 
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
-use ferrisetw::provider::Provider;
+use ferrisetw::provider::{EventFilter, Provider};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{UserTrace, stop_trace_by_name};
 
@@ -16,6 +16,11 @@ const KEYWORD_PROCESS: u64 = 0x10;
 const EVENT_START: u16 = 1;
 const EVENT_STOP: u16 = 2;
 const TRACE_NAME: &str = "VpnServiceProcessTrace";
+
+const DNS_CLIENT: &str = "1c95126e-7eea-49a9-a3fe-a378b03ddb4d";
+/// Logged inside the process that asks, before the query is sent.
+const EVENT_QUERY: u16 = 3006;
+const DNS_TRACE_NAME: &str = "VpnServiceDnsTrace";
 
 #[derive(Debug, Clone, Copy)]
 pub enum ProcessEvent {
@@ -54,11 +59,41 @@ impl ProcessMonitor {
             .any(KEYWORD_PROCESS)
             .add_callback(callback)
             .build();
-        UserTrace::new()
-            .named(TRACE_NAME.into())
-            .enable(provider)
-            .start_and_process()
-            .map(Self)
-            .map_err(|e| io::Error::other(format!("ETW: {e:?}")))
+        start(TRACE_NAME, provider).map(Self)
     }
+}
+
+/// Names that programs look up through Windows. Stops when dropped.
+pub struct DnsMonitor(#[allow(dead_code)] UserTrace);
+
+impl DnsMonitor {
+    /// `on_query` gets the process and the name, on the trace thread.
+    pub fn start(on_query: impl Fn(u32, &str) + Send + Sync + 'static) -> io::Result<Self> {
+        let _ = stop_trace_by_name(DNS_TRACE_NAME);
+        let callback = move |record: &EventRecord, schemas: &SchemaLocator| {
+            if record.event_id() != EVENT_QUERY {
+                return;
+            }
+            let Ok(schema) = schemas.event_schema(record) else {
+                return;
+            };
+            let parser = Parser::create(record, &schema);
+            if let Ok(name) = parser.try_parse::<String>("QueryName") {
+                on_query(record.process_id(), &name);
+            }
+        };
+        let provider = Provider::by_guid(DNS_CLIENT)
+            .add_filter(EventFilter::ByEventIds(vec![EVENT_QUERY]))
+            .add_callback(callback)
+            .build();
+        start(DNS_TRACE_NAME, provider).map(Self)
+    }
+}
+
+fn start(name: &str, provider: Provider) -> io::Result<UserTrace> {
+    UserTrace::new()
+        .named(name.into())
+        .enable(provider)
+        .start_and_process()
+        .map_err(|e| io::Error::other(format!("ETW: {e:?}")))
 }

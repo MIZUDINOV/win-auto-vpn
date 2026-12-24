@@ -11,11 +11,11 @@ use vpn_core::Verdict;
 use crate::classify::Classifier;
 use crate::direct_tcp::{DirectTcp, FlowKey};
 use crate::direct_udp::{DirectUdp, is_link_scoped};
+use crate::dns::{self, DirectDns};
 use crate::packet::{self, Header, TCP, UDP};
 use crate::reassembly::Reassembler;
 use crate::stats::Stats;
 
-const DNS: u16 = 53;
 /// Longer than Windows keeps repeating a SYN.
 const SYN_MEMORY: Duration = Duration::from_secs(30);
 const MAX_SYNS: usize = 16_384;
@@ -26,6 +26,7 @@ pub struct Router {
     pub classifier: Classifier,
     pub tcp: Arc<DirectTcp>,
     pub udp: Arc<DirectUdp>,
+    pub dns: DirectDns,
     pub stats: Arc<Stats>,
     pub tunnel: TunnelSend,
     /// Off while only the direct connections of running games are kept alive.
@@ -62,8 +63,15 @@ impl Router {
             }
             return;
         }
-        if dst.port() == DNS {
+        if dst.port() == dns::PORT {
             // Usually sent by the system resolver on behalf of any program.
+            if h.proto == UDP
+                && self.tunnel_on.load(Ordering::Relaxed)
+                && let Some(query) = h.udp_payload(p)
+                && self.dns.handle(src, dst, query)
+            {
+                return;
+            }
             self.to_tunnel(&p[..h.total]);
             return;
         }
@@ -119,6 +127,7 @@ impl Router {
     pub fn sweep(&self) {
         self.tcp.sweep();
         self.udp.sweep();
+        self.dns.sweep();
         self.tunnelled
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -142,7 +151,7 @@ impl Router {
         let port = |at: usize| u16::from_be_bytes([c.datagram[at], c.datagram[at + 1]]);
         let src = SocketAddr::new(h.src, port(0));
         let dst = SocketAddr::new(h.dst, port(2));
-        if dst.port() != DNS && self.udp.verdict(src) == Verdict::Direct {
+        if dst.port() != dns::PORT && self.udp.verdict(src) == Verdict::Direct {
             self.stats.direct_up.add(payload.len());
             self.udp.send(src, dst, payload);
         } else {
