@@ -159,6 +159,7 @@ impl Controller {
                 },
             }
         ));
+        on!(app, on_connect_anyway, |c| c.send(ClientMsg::Connect));
         on!(app, on_import_profile, |c| c.import_profile());
         on!(app, on_remove_profile, |c| c.send(ClientMsg::RemoveProfile));
         on!(app, on_add_exe, |c| c.add_exe());
@@ -218,7 +219,10 @@ impl Controller {
                 }
                 Connection::Disconnected
                 | Connection::Error { .. }
-                | Connection::WaitingForGames => (ClientMsg::Connect, false),
+                | Connection::WaitingForGames => (
+                    ClientMsg::Connect,
+                    s.groups.iter().any(|g| !g.pids.is_empty()),
+                ),
                 Connection::Disconnecting => return,
                 _ => (
                     ClientMsg::Disconnect {
@@ -229,7 +233,10 @@ impl Controller {
             },
         };
         if ask {
-            self.app().set_ask_disconnect(true);
+            match msg {
+                ClientMsg::Connect => self.app().set_ask_connect(true),
+                _ => self.app().set_ask_disconnect(true),
+            }
             self.open_window();
         } else {
             self.send(msg);
@@ -274,7 +281,7 @@ impl Controller {
             .pick_file();
         if let Some(path) = picked {
             self.send(ClientMsg::AddExe {
-                path: path.to_string_lossy().into_owned(),
+                path: vpn_core::paths::real(&path),
             });
         }
     }
@@ -390,6 +397,9 @@ impl Controller {
         // A dialog about a situation that is already over must not linger.
         if !s.groups.iter().any(|g| g.direct) {
             app.set_ask_disconnect(false);
+        }
+        if !s.groups.iter().any(|g| !g.pids.is_empty()) {
+            app.set_ask_connect(false);
         }
         let ask = app.get_ask_restart_id();
         if !ask.is_empty()

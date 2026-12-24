@@ -26,9 +26,14 @@ const MAX_IGNORED: usize = 500;
 /// Data goes out but nothing comes back for this long: the link is down.
 const STALLED_SECONDS: u32 = 15;
 const RETRY: Duration = Duration::from_secs(10);
+/// How often to list all processes without and with ETW events.
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(5);
+const RECONCILE_EVERY: Duration = Duration::from_secs(30);
 
-type Attempt = JoinHandle<io::Result<Active>>;
+struct Attempt {
+    task: JoinHandle<io::Result<Active>>,
+    cancel: oneshot::Sender<()>,
+}
 
 enum Vpn {
     Off,
@@ -56,6 +61,7 @@ pub struct App {
     events: Events,
     last_state: Option<AppState>,
     last_totals: [u64; 4],
+    last_datagrams: u64,
     /// Set while connecting at boot or after a failure of the adapter, until
     /// it works or the user steps in.
     retry_at: Option<Instant>,
@@ -107,6 +113,7 @@ pub async fn run(store: Store, mut shutdown: oneshot::Receiver<()>) -> io::Resul
         events,
         last_state: None,
         last_totals: [0; 4],
+        last_datagrams: 0,
         retry_at: connect_now.then(Instant::now),
     };
     app.rescan().await;
@@ -128,7 +135,10 @@ pub async fn run(store: Store, mut shutdown: oneshot::Receiver<()>) -> io::Resul
             Some(()) = route_rx.recv() => app.on_routes().await,
             done = app.attempt() => app.on_connected(done).await,
             _ = tick.tick() => {
-                if monitor.is_none() && last_snapshot.elapsed() > SNAPSHOT_EVERY {
+                // Events can be lost, and a missed exit would keep a game
+                // "running" forever.
+                let every = if monitor.is_some() { RECONCILE_EVERY } else { SNAPSHOT_EVERY };
+                if last_snapshot.elapsed() > every {
                     last_snapshot = Instant::now();
                     app.poll_processes();
                 }
@@ -148,7 +158,7 @@ impl App {
     /// Finishes together with the current connection attempt, if any.
     async fn attempt(&mut self) -> io::Result<Active> {
         match &mut self.vpn {
-            Vpn::Connecting(a) => a.await.map_err(io::Error::other)?,
+            Vpn::Connecting(a) => (&mut a.task).await.map_err(io::Error::other)?,
             _ => std::future::pending().await,
         }
     }
@@ -165,16 +175,20 @@ impl App {
             .load_profile()
             .map_err(|e| format!("Не удалось прочитать профиль: {e}"))?;
         self.disconnect().await;
-        self.vpn = Vpn::Connecting(tokio::spawn(Active::connect(
+        let (cancel, cancelled) = oneshot::channel();
+        let task = tokio::spawn(Active::connect(
             profile,
             self.config.settings.allow_lan,
             self.classifier.clone(),
-        )));
+            cancelled,
+        ));
+        self.vpn = Vpn::Connecting(Attempt { task, cancel });
         Ok(())
     }
 
     async fn on_connected(&mut self, result: io::Result<Active>) {
         self.last_totals = [0; 4];
+        self.last_datagrams = 0;
         self.vpn = match result {
             Ok(active) => {
                 self.retry_at = None;
@@ -201,9 +215,9 @@ impl App {
         match std::mem::replace(&mut self.vpn, Vpn::Off) {
             Vpn::Off | Vpn::Failed(_) => {}
             Vpn::Connecting(a) => {
-                a.abort();
-                // It may have finished just before being aborted.
-                if let Ok(Ok(active)) = a.await {
+                let _ = a.cancel.send(());
+                // It may have succeeded just before that.
+                if let Ok(Ok(active)) = a.task.await {
                     active.stop().await;
                 }
             }
@@ -270,6 +284,19 @@ impl App {
         if matches!(self.vpn, Vpn::Games(_)) && !self.any_direct() {
             self.disconnect().await;
         }
+        if let Vpn::On {
+            active, stalled, ..
+        } = &mut self.vpn
+            && *stalled >= STALLED_SECONDS
+            && stalled.is_multiple_of(STALLED_SECONDS)
+        {
+            // Counted already, so this does not repeat while nothing is sent.
+            *stalled += 1;
+            tracing::warn!("the server is silent, restarting WireGuard");
+            if let Err(e) = active.engine.restart_tunnel().await {
+                tracing::warn!("restarting WireGuard: {e}");
+            }
+        }
         if self.retry_at.is_some_and(|t| t <= Instant::now())
             && matches!(self.vpn, Vpn::Off | Vpn::Failed(_))
             && let Err(e) = self.connect().await
@@ -291,13 +318,18 @@ impl App {
             s.direct_down.get(),
             s.direct_up.get(),
         ];
+        let datagrams = s.server_datagrams.get();
         let mut rate = [0; 4];
         for (r, (n, l)) in rate.iter_mut().zip(now.iter().zip(&self.last_totals)) {
             *r = n.saturating_sub(*l);
         }
         self.last_totals = now;
+        // The server confirms data within 10 seconds even if it has nothing to
+        // say, so an upload without any answer means that the link is down.
+        let answered = datagrams != self.last_datagrams;
+        self.last_datagrams = datagrams;
         if let Vpn::On { stalled, .. } = &mut self.vpn {
-            if rate[0] > 0 {
+            if answered {
                 *stalled = 0;
             } else if rate[1] > 0 {
                 *stalled = stalled.saturating_add(1);
@@ -348,7 +380,7 @@ impl App {
         }
     }
 
-    /// Fallback when process events are unavailable.
+    /// Brings the table in line with the processes that really exist.
     fn poll_processes(&mut self) {
         let Ok(all) = process::snapshot() else { return };
         let alive: BTreeSet<_> = all.iter().map(|p| p.key).collect();
@@ -358,6 +390,8 @@ impl App {
             .running_paths()
             .map(|(k, _)| k)
             .filter(|k| !alive.contains(k))
+            // It may have started after the list was made.
+            .filter(|k| process::key(k.pid).ok() != Some(*k))
             .collect();
         for k in gone {
             table.on_exit(k.pid, Some(k.created));

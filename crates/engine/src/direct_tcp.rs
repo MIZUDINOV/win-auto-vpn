@@ -40,7 +40,9 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Closed flows keep passing the last FIN and ACK packets for a while.
 const LINGER: Duration = Duration::from_secs(30);
 
-type FlowKey = (SocketAddr, SocketAddr);
+const BUFFER: usize = 64 * 1024;
+
+pub type FlowKey = (SocketAddr, SocketAddr);
 
 enum State {
     /// Connecting to the real destination.
@@ -338,7 +340,8 @@ async fn accept(this: Weak<DirectTcp>, listener: TcpListener) {
 
 async fn relay(mut local: TcpStream, mut remote: TcpStream) {
     let _ = local.set_nodelay(true);
-    let result = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+    let result =
+        tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, BUFFER, BUFFER).await;
     if result.is_err() {
         // Pass an aborted connection on as a reset, not as a clean end.
         for s in [&local, &remote] {

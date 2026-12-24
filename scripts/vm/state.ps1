@@ -15,9 +15,9 @@ $lines += Get-NetRoute | Sort-Object InterfaceAlias, DestinationPrefix, NextHop 
 $lines += '== dns'
 $lines += Get-DnsClientServerAddress | Sort-Object InterfaceAlias, AddressFamily |
     ForEach-Object { "$($_.InterfaceAlias) | $($_.AddressFamily) | $($_.ServerAddresses -join ',')" }
-$lines += '== firewall rule'
-$lines += Get-NetFirewallRule -DisplayName 'VPN Service: direct TCP' -ErrorAction SilentlyContinue |
-    ForEach-Object { $_.DisplayName }
+$lines += '== firewall rules'
+$lines += Get-NetFirewallRule -DisplayName 'VPN Service: *' -ErrorAction SilentlyContinue |
+    Sort-Object DisplayName | ForEach-Object { $_.DisplayName }
 $lines += '== wfp filters'
 $wfp = Join-Path $env:TEMP 'vpn-wfp.xml'
 netsh wfp show filters "file=$wfp" | Out-Null

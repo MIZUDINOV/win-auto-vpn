@@ -10,6 +10,21 @@ pub fn normalize(path: &str) -> String {
     path.trim_end_matches('\\').to_lowercase()
 }
 
+/// Resolves junctions, substituted drives and short names. Windows reports the
+/// real path of a running process, so a rule for any other spelling would never
+/// match. Falls back to the given path.
+pub fn real(path: &std::path::Path) -> String {
+    let path = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+    }
+}
+
 pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }

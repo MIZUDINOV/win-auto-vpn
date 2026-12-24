@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ipnet::IpNet;
+use tokio::sync::oneshot;
 use vpn_core::wgconf::TunnelConfig;
 use vpn_engine::{Classifier, Engine, LISTENER_V4, LISTENER_V6, PEER_V4, PEER_V6};
 use vpn_platform::firewall;
@@ -29,9 +30,9 @@ struct FirewallRule;
 impl Drop for FirewallRule {
     fn drop(&mut self) {
         // COM wants a thread of its own, away from the async runtime.
-        let done = std::thread::spawn(firewall::remove_rule).join();
+        let done = std::thread::spawn(firewall::remove_rules).join();
         if !matches!(done, Ok(Ok(()))) {
-            tracing::warn!("the firewall rule was not removed");
+            tracing::warn!("the firewall rules were not removed");
         }
     }
 }
@@ -52,10 +53,13 @@ fn context(what: &'static str) -> impl FnOnce(io::Error) -> io::Error {
 }
 
 impl Active {
+    /// Sending to `cancel` or dropping its sender ends the attempt with a full
+    /// clean-up, unlike aborting the task.
     pub async fn connect(
         config: TunnelConfig,
         allow_lan: bool,
         classifier: Classifier,
+        mut cancel: oneshot::Receiver<()>,
     ) -> io::Result<Self> {
         let physical = netif::physical(None)?;
         if physical == Physical::default() {
@@ -65,7 +69,10 @@ impl Active {
             ));
         }
         // Resolved before the kill switch closes ordinary DNS.
-        let endpoint = resolve(&config, physical).await?;
+        let endpoint = tokio::select! {
+            r = resolve(&config, physical) => r?,
+            _ = &mut cancel => return Err(cancelled()),
+        };
 
         let exe = std::env::current_exe()?;
         let kill_switch =
@@ -95,7 +102,11 @@ impl Active {
             physical,
             ipv6: config.ipv6,
         };
-        match active.open_tunnel(&config).await {
+        let opened = tokio::select! {
+            r = active.open_tunnel(&config) => r,
+            _ = &mut cancel => Err(cancelled()),
+        };
+        match opened {
             Ok(()) => Ok(active),
             Err(e) => {
                 active.stop().await;
@@ -196,6 +207,10 @@ impl Active {
     }
 }
 
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
+
 fn set_up_adapter(luid: u64, config: &TunnelConfig) -> io::Result<()> {
     netif::configure(luid, false, config.mtu)?;
     if config.ipv6 {
@@ -218,7 +233,7 @@ async fn add_firewall_rule(exe: PathBuf, ipv6: bool) -> io::Result<FirewallRule>
     }
     tokio::task::spawn_blocking(move || {
         let guard = FirewallRule;
-        firewall::allow_listener(&exe, &pairs).map(|()| guard)
+        firewall::allow(&exe, &pairs).map(|()| guard)
     })
     .await
     .map_err(io::Error::other)?

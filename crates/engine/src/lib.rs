@@ -78,16 +78,16 @@ impl Engine {
             tunnel_on: AtomicBool::new(true),
             ipv6: config.ipv6,
             fragments: Default::default(),
+            tunnelled: Default::default(),
         });
 
         let sweeper = tokio::spawn({
-            let (tcp, udp) = (router.tcp.clone(), router.udp.clone());
+            let router = router.clone();
             async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     tick.tick().await;
-                    tcp.sweep();
-                    udp.sweep();
+                    router.sweep();
                 }
             }
         });
@@ -143,6 +143,14 @@ impl Engine {
         if p == Physical::default() {
             return Ok(());
         }
+        match &self.wireguard {
+            Some(w) => w.rebind().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Restarts WireGuard with a new socket and handshake, on the same server.
+    pub async fn restart_tunnel(&self) -> io::Result<()> {
         match &self.wireguard {
             Some(w) => w.rebind().await,
             None => Ok(()),

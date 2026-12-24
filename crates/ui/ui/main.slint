@@ -123,6 +123,15 @@ export component MainWindow inherits Window {
             Btn { text: "Отмена"; clicked => { App.ask-disconnect = false; } }
         }
     }
+    if App.ask-connect: Dialog {
+        title: "Игра из исключений запущена";
+        body: "При включении VPN её соединение, скорее всего, оборвётся. За выход из матча бывает штраф.";
+        HorizontalLayout {
+            spacing: 8px;
+            Btn { horizontal-stretch: 1; text: "Отмена"; clicked => { App.ask-connect = false; } }
+            Btn { horizontal-stretch: 1; text: "Включить VPN"; danger: true; clicked => { App.ask-connect = false; App.connect-anyway(); } }
+        }
+    }
     if App.ask-restart-id != "": Dialog {
         title: "Закрыть «" + App.ask-restart-name + "»?";
         body: "Несохранённый прогресс может пропасть, а за выход из матча бывает штраф. После закрытия запустите игру снова.";

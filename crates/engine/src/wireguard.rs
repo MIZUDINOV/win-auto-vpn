@@ -9,7 +9,7 @@ use gotatun::device::{self, Device, Peer};
 use gotatun::packet::{Ip, Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, IpSend, MtuWatcher};
 use gotatun::udp::socket::{SockOpt, UdpSocket};
-use gotatun::udp::{UdpTransportFactory, UdpTransportFactoryParams};
+use gotatun::udp::{UdpRecv, UdpTransportFactory, UdpTransportFactoryParams};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use ipnetwork::IpNetwork;
 use tokio::sync::mpsc;
@@ -27,17 +27,18 @@ const UDP_BUFFER: usize = 4 * 1024 * 1024;
 /// Creates sockets on the physical interface that is current at that moment.
 struct PinnedUdp {
     egress: Arc<Egress>,
+    stats: Arc<Stats>,
     v6: bool,
 }
 
 impl UdpTransportFactory for PinnedUdp {
     type Send = UdpSocket;
-    type Recv = UdpSocket;
+    type Recv = Receiver;
 
     async fn bind(
         &mut self,
         params: &UdpTransportFactoryParams,
-    ) -> io::Result<(UdpSocket, UdpSocket)> {
+    ) -> io::Result<(UdpSocket, Receiver)> {
         let ip: IpAddr = if self.v6 {
             Ipv6Addr::UNSPECIFIED.into()
         } else {
@@ -51,7 +52,37 @@ impl UdpTransportFactory for PinnedUdp {
         let socket = UdpSocket::bind(SocketAddr::new(ip, params.port), opts)?;
         // Nothing is sent before `bind` returns, so nothing escapes the pin.
         self.egress.pin(socket.socket(), self.v6)?;
-        Ok((socket.clone(), socket))
+        let receiver = Receiver {
+            socket: socket.clone(),
+            stats: self.stats.clone(),
+        };
+        Ok((socket, receiver))
+    }
+}
+
+/// gotatun gives up on the first receive error, but Windows also reports an
+/// ICMP "port unreachable" that way, for example while the server restarts.
+struct Receiver {
+    socket: UdpSocket,
+    stats: Arc<Stats>,
+}
+
+impl UdpRecv for Receiver {
+    type RecvManyBuf = ();
+
+    async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
+        loop {
+            match self.socket.recv_from(pool).await {
+                Ok(received) => {
+                    self.stats.server_datagrams.add(1);
+                    return Ok(received);
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    tokio::task::yield_now().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -130,6 +161,7 @@ impl WireGuard {
         let device = device::build()
             .with_udp(PinnedUdp {
                 egress,
+                stats: stats.clone(),
                 v6: endpoint.is_ipv6(),
             })
             .with_ip_pair(

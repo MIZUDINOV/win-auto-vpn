@@ -203,7 +203,11 @@ Connect-VMNetworkAdapter -VMName 'VpnTest' -SwitchName 'Default Switch'
 
 Ожидается «Восстанавливаем связь…», затем «Защищено». Повторите команды 1 и 2.
 
-### 8.5. Отключение во время «игры»
+### 8.5. Включение при запущенной «игре»
+
+Отключите VPN, запустите `udpcheck.exe` из шага 8.6 с `-Count 60` и нажмите кнопку подключения. Ожидается предупреждение «Игра из исключений запущена», по «Отмена» ничего не меняется.
+
+### 8.6. Отключение во время «игры»
 
 1. Запустите долгую проверку:
 
@@ -228,7 +232,7 @@ powershell -ExecutionPolicy Bypass -File C:\VpnTest\state.ps1 -Out C:\VpnTest\af
 Compare-Object (Get-Content C:\VpnTest\before.txt) (Get-Content C:\VpnTest\after.txt)
 ```
 
-Ожидается пустой вывод и рабочий интернет. Различия допустимы только из-за смены адреса самой ВМ, например после шага 8.4. Строк с «VPN Tunnel», правила брандмауэра и фильтров `VPN kill switch` быть не должно.
+Ожидается пустой вывод и рабочий интернет. Различия допустимы только из-за смены адреса самой ВМ, например после шага 8.4. Строк с «VPN Tunnel», правил брандмауэра `VPN Service: *` и фильтров `VPN kill switch` быть не должно.
 
 ## 10. Аварийное завершение
 
@@ -242,7 +246,7 @@ Stop-Process -Name vpn-service -Force
 
 - Интернет работает уже **без VPN**: это известное ограничение прототипа.
 - Адаптера и фильтров нет.
-- Правило `VPN Service: direct TCP` может остаться.
+- Правила брандмауэра `VPN Service: direct TCP` и `VPN Service: direct UDP` могут остаться.
 - Повторный запуск службы и подключение работают.
 
 ## 11. Откат
@@ -261,10 +265,10 @@ Restore-VMSnapshot -VMName 'VpnTest' -Name 'clean'
    Stop-Process -Name vpn-service,vpn-ui -Force -ErrorAction SilentlyContinue
    ```
 
-2. Удалите правило брандмауэра:
+2. Удалите правила брандмауэра:
 
    ```powershell
-   Remove-NetFirewallRule -DisplayName 'VPN Service: direct TCP' -ErrorAction SilentlyContinue
+   Remove-NetFirewallRule -DisplayName 'VPN Service: *' -ErrorAction SilentlyContinue
    ```
 
 3. Остановите сеанс событий о процессах:
@@ -289,7 +293,8 @@ Restore-VMSnapshot -VMName 'VpnTest' -Name 'clean'
 | 8.2. Утечки | | |
 | 8.3. Потеря сервера | | |
 | 8.4. Смена сети | | |
-| 8.5. Отключение во время «игры» | | |
+| 8.5. Включение при запущенной «игре» | | |
+| 8.6. Отключение во время «игры» | | |
 | 9. Штатное выключение | | |
 | 10. Аварийное завершение | | |
 

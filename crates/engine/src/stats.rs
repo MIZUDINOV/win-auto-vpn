@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Stats {
     pub tunnel_up: Counter,
     pub tunnel_down: Counter,
+    /// Datagrams from the server, including keepalives and handshakes.
+    pub server_datagrams: Counter,
     pub direct_up: Counter,
     pub direct_down: Counter,
 }

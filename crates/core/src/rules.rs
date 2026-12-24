@@ -261,7 +261,13 @@ impl Policy {
         }
 
         match parent {
-            Some(p) if p.verdict == Verdict::Direct && p.propagates && !is_browser(path) => {
+            // A launcher that outlives its group must not keep spreading it.
+            Some(p)
+                if p.verdict == Verdict::Direct
+                    && p.propagates
+                    && !is_browser(path)
+                    && p.group.as_deref().is_some_and(|g| self.has_group(g)) =>
+            {
                 p.clone()
             }
             _ => Decision::TUNNEL,

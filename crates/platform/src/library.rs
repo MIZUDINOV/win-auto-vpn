@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use vpn_core::games::{InstalledGame, Store};
-use vpn_core::paths::is_local_absolute;
+use vpn_core::paths::{is_local_absolute, real};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::w;
@@ -98,7 +98,7 @@ fn steam() -> Vec<InstalledGame> {
                 games.push(InstalledGame {
                     store: Store::Steam,
                     name,
-                    dir: path.to_string_lossy().into_owned(),
+                    dir: real(&path),
                 });
             }
         }
@@ -145,7 +145,7 @@ fn epic() -> Vec<InstalledGame> {
         .map(|m| InstalledGame {
             store: Store::Epic,
             name: m.display_name,
-            dir: m.install_location,
+            dir: real(Path::new(&m.install_location)),
         })
         .collect()
 }

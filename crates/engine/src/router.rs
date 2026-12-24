@@ -1,19 +1,24 @@
 //! Decides for every packet from Windows where it goes.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use vpn_core::Verdict;
 
 use crate::classify::Classifier;
-use crate::direct_tcp::DirectTcp;
+use crate::direct_tcp::{DirectTcp, FlowKey};
 use crate::direct_udp::{DirectUdp, is_link_scoped};
 use crate::packet::{self, Header, TCP, UDP};
 use crate::reassembly::Reassembler;
 use crate::stats::Stats;
 
 const DNS: u16 = 53;
+/// Longer than Windows keeps repeating a SYN.
+const SYN_MEMORY: Duration = Duration::from_secs(30);
+const MAX_SYNS: usize = 16_384;
 
 pub type TunnelSend = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
@@ -27,6 +32,8 @@ pub struct Router {
     pub tunnel_on: AtomicBool,
     pub ipv6: bool,
     pub fragments: Mutex<Reassembler>,
+    /// Recent connection attempts sent into the tunnel, by sequence number.
+    pub tunnelled: Mutex<HashMap<FlowKey, (u32, Instant)>>,
 }
 
 impl Router {
@@ -83,16 +90,39 @@ impl Router {
         let opening = flags & (packet::FLAG_SYN | packet::FLAG_ACK) == packet::FLAG_SYN;
         // The verdict is taken on the first packet only. Later packets of a
         // connection that is not in the direct table belong to the tunnel.
-        if opening
-            && self
-                .classifier
-                .tcp(src, dst)
-                .is_some_and(|o| o.verdict == Verdict::Direct)
-        {
-            self.tcp.open(p, h, src, dst);
-        } else {
-            self.to_tunnel(&p[..h.total]);
+        if opening {
+            let seq = h.tcp_seq(p);
+            let mut tunnelled = self
+                .tunnelled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // A repeated SYN must follow the first one. Its owner may have been
+            // unknown then, and the server may be answering already.
+            let repeated = tunnelled.get(&(src, dst)).is_some_and(|(s, _)| *s == seq);
+            if !repeated {
+                let owner = self.classifier.tcp(src, dst);
+                if owner.is_some_and(|o| o.verdict == Verdict::Direct) {
+                    tunnelled.remove(&(src, dst));
+                    drop(tunnelled);
+                    self.tcp.open(p, h, src, dst);
+                    return;
+                }
+                if tunnelled.len() < MAX_SYNS {
+                    tunnelled.insert((src, dst), (seq, Instant::now()));
+                }
+            }
         }
+        self.to_tunnel(&p[..h.total]);
+    }
+
+    /// Called once a second.
+    pub fn sweep(&self) {
+        self.tcp.sweep();
+        self.udp.sweep();
+        self.tunnelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, (_, t)| t.elapsed() < SYN_MEMORY);
     }
 
     fn fragment(&self, p: &[u8], h: &Header, f: packet::Fragment) {
