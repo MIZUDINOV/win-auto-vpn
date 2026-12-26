@@ -3,7 +3,7 @@ use vpn_core::games::InstalledGame;
 use vpn_core::rules::ExclusionGroup;
 
 /// Bumped on every incompatible change; both sides must match.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisconnectMode {
@@ -53,6 +53,11 @@ pub enum ClientMsg {
         path: String,
         accept: bool,
     },
+    /// Takes back an accepted candidate.
+    RemoveProgram {
+        group: String,
+        path: String,
+    },
     AnswerOffer {
         offer: u64,
         answer: OfferAnswer,
@@ -68,23 +73,29 @@ pub enum ClientMsg {
 /// The imported profile contains a private key, so its text is never printed.
 impl std::fmt::Debug for ClientMsg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            Self::Hello { .. } => "Hello",
-            Self::Connect => "Connect",
-            Self::Disconnect { .. } => "Disconnect",
-            Self::ImportProfile { .. } => "ImportProfile",
-            Self::RemoveProfile => "RemoveProfile",
-            Self::AddExe { .. } => "AddExe",
-            Self::AddLibraryGame { .. } => "AddLibraryGame",
-            Self::SetGroupEnabled { .. } => "SetGroupEnabled",
-            Self::RemoveGroup { .. } => "RemoveGroup",
-            Self::AnswerCandidate { .. } => "AnswerCandidate",
-            Self::AnswerOffer { .. } => "AnswerOffer",
-            Self::Unignore { .. } => "Unignore",
-            Self::RescanLibrary => "RescanLibrary",
-            Self::SetSettings(_) => "SetSettings",
-        };
-        f.write_str(name)
+        match self {
+            Self::Hello { version } => write!(f, "Hello, version {version}"),
+            Self::Connect => f.write_str("Connect"),
+            Self::Disconnect { mode } => write!(f, "Disconnect {mode:?}"),
+            Self::ImportProfile { name, .. } => write!(f, "ImportProfile {name:?}"),
+            Self::RemoveProfile => f.write_str("RemoveProfile"),
+            Self::AddExe { path } => write!(f, "AddExe {path}"),
+            Self::AddLibraryGame { dir } => write!(f, "AddLibraryGame {dir}"),
+            Self::SetGroupEnabled { id, enabled } => {
+                write!(f, "SetGroupEnabled {id} enabled={enabled}")
+            }
+            Self::RemoveGroup { id } => write!(f, "RemoveGroup {id}"),
+            Self::AnswerCandidate {
+                group,
+                path,
+                accept,
+            } => write!(f, "AnswerCandidate {group} accept={accept} {path}"),
+            Self::RemoveProgram { group, path } => write!(f, "RemoveProgram {group} {path}"),
+            Self::AnswerOffer { offer, answer } => write!(f, "AnswerOffer {offer} {answer:?}"),
+            Self::Unignore { path } => write!(f, "Unignore {path}"),
+            Self::RescanLibrary => f.write_str("RescanLibrary"),
+            Self::SetSettings(s) => write!(f, "{s:?}"),
+        }
     }
 }
 
@@ -122,6 +133,9 @@ pub enum Connection {
     Error {
         text: String,
     },
+    /// Turned on without a VPN profile: there is no tunnel and the network of
+    /// the computer is left alone, so nothing is protected.
+    NoTunnel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -145,8 +159,6 @@ pub struct GroupView {
     /// At least one running process is really going direct.
     pub direct: bool,
     pub pending_restart: bool,
-    /// False when the built-in process list has not been confirmed yet.
-    pub verified: bool,
     /// Related programs that need the user's confirmation.
     pub candidates: Vec<String>,
 }
@@ -177,4 +189,19 @@ pub struct Offer {
     pub name: String,
     pub path: String,
     pub pid: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_text_is_never_printed() {
+        let msg = ClientMsg::ImportProfile {
+            name: "Home".into(),
+            text: "PrivateKey = secret".into(),
+        };
+        let printed = format!("{msg:?}");
+        assert!(printed.contains("Home") && !printed.contains("secret"));
+    }
 }

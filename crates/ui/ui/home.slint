@@ -21,9 +21,9 @@ component Lane inherits HorizontalLayout {
 
 export component HomePage inherits VerticalLayout {
     property <bool> live: App.phase == Phase.on || App.phase == Phase.waiting;
-    property <bool> busy: App.phase == Phase.connecting || App.phase == Phase.reconnecting || App.phase == Phase.disconnecting;
+    property <bool> busy: App.phase == Phase.connecting || App.phase == Phase.reconnecting || App.phase == Phase.disconnecting || App.phase == Phase.starting;
     property <color> tint: App.phase == Phase.on ? Theme.tunnel
-        : App.phase == Phase.waiting ? Theme.direct
+        : App.phase == Phase.waiting || App.phase == Phase.no-tunnel ? Theme.direct
         : App.phase == Phase.error ? Theme.danger : Theme.muted;
     property <string> headline: App.phase == Phase.on ? "Защищено"
         : App.phase == Phase.connecting ? "Подключение…"
@@ -32,15 +32,19 @@ export component HomePage inherits VerticalLayout {
         : App.phase == Phase.waiting ? "VPN выключен"
         : App.phase == Phase.error ? "Не удалось подключиться"
         : App.phase == Phase.no-service ? "Служба не запущена"
-        : App.phase == Phase.no-profile ? "Нужен профиль" : "Не подключено";
+        : App.phase == Phase.starting ? "Запуск…"
+        : App.phase == Phase.no-tunnel ? "Включён без туннеля"
+        : App.phase == Phase.no-profile ? "VPN выключен" : "Не подключено";
     property <string> details: App.phase == Phase.on ? App.profile-name + " · " + App.uptime
         : App.phase == Phase.reconnecting ? "Исключения идут напрямую, остальное заблокировано"
         : App.phase == Phase.waiting ? "Прямые соединения игр сохранятся до выхода из них"
         : App.phase == Phase.error ? App.error-text
-        : App.phase == Phase.no-service ? "Перезапустите компьютер или переустановите программу"
-        : App.phase == Phase.no-profile ? "Импортируйте файл .conf от вашего VPN-сервера"
+        : App.phase == Phase.no-service ? (App.service-note != "" ? App.service-note : "Нажмите кнопку, чтобы запустить")
+        : App.phase == Phase.starting ? "Если Windows спросит разрешение, подтвердите его"
+        : App.phase == Phase.no-tunnel ? "Нет профиля: трафик идёт напрямую, защиты нет"
+        : App.phase == Phase.no-profile ? "Профиля нет: включить можно, но туннеля не будет"
         : App.phase == Phase.off ? "Трафик идёт напрямую, минуя VPN" : App.profile-name;
-    property <bool> can-toggle: App.phase != Phase.no-service && App.phase != Phase.no-profile && App.phase != Phase.disconnecting;
+    property <bool> can-toggle: App.phase != Phase.starting && App.phase != Phase.disconnecting;
 
     padding: 16px;
     spacing: 14px;
@@ -60,7 +64,7 @@ export component HomePage inherits VerticalLayout {
             animate border-color { duration: 200ms; }
 
             accessible-role: button;
-            accessible-label: App.phase == Phase.on || root.busy ? "Отключить VPN" : "Подключить VPN";
+            accessible-label: App.phase == Phase.on || App.phase == Phase.no-tunnel || (root.busy && App.phase != Phase.starting) ? "Отключить VPN" : "Подключить VPN";
             accessible-enabled: root.can-toggle;
             accessible-action-default => { if (root.can-toggle) { App.toggle-connection(); } }
 
@@ -95,7 +99,7 @@ export component HomePage inherits VerticalLayout {
         Note { text: root.details; horizontal-alignment: center; font-size: 13px; }
     }
 
-    if App.phase == Phase.no-profile: HorizontalLayout {
+    if App.phase == Phase.no-profile || App.phase == Phase.no-tunnel: HorizontalLayout {
         alignment: center;
         Btn { text: "Импортировать .conf"; primary: true; clicked => { App.import-profile(); } }
     }

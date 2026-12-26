@@ -68,6 +68,13 @@ impl Active {
                 "Нет подключения к интернету",
             ));
         }
+        tracing::info!(
+            "connecting to {}:{}, physical interfaces {physical:?}, ipv6={}, allow_lan={allow_lan}, mtu={}",
+            config.endpoint.host,
+            config.endpoint.port,
+            config.ipv6,
+            config.mtu
+        );
         // The network stays as it was until the server answers, so a dead VPN
         // blocks nobody. Only then are the kill switch and routes turned on.
         let endpoint = tokio::select! {
@@ -75,18 +82,23 @@ impl Active {
             _ = &mut cancel => return Err(cancelled()),
         };
 
+        tracing::info!("server address {endpoint}");
+
         let exe = std::env::current_exe()?;
         let tun = tokio::task::spawn_blocking(Tun::create)
             .await
             .map_err(io::Error::other)?
             .map_err(context("Не удалось создать сетевой адаптер"))?;
         let tun = Arc::new(tun);
+        tracing::info!("adapter created");
         let luid = tun.luid();
         tokio::task::block_in_place(|| set_up_adapter(luid, &config))
             .map_err(context("Не удалось настроить адаптер"))?;
         let rule = add_firewall_rule(exe.clone(), config.ipv6)
             .await
             .map_err(context("Не удалось настроить брандмауэр"))?;
+
+        tracing::info!("adapter and firewall are set up, waiting for the server");
 
         let engine = Engine::start(tun.clone(), &config, endpoint, physical, classifier).await?;
         let mut active = Self {
@@ -104,6 +116,7 @@ impl Active {
         match opened {
             Ok(()) => Ok(active),
             Err(e) => {
+                tracing::info!("connection given up, undoing all changes");
                 active.stop().await;
                 Err(e)
             }
@@ -128,12 +141,15 @@ impl Active {
                 )
             })?;
 
+        tracing::info!("the server has answered");
+
         let luid = self.tun.luid();
         // First, so that nothing slips past while the routes are changing.
         let kill_switch = KillSwitch::enable(exe, allow_lan)
             .and_then(|k| k.allow_tun(luid).map(|()| k))
             .map_err(context("Не удалось включить защиту"))?;
         self.kill_switch = Some(kill_switch);
+        tracing::info!("kill switch is on");
         let network = || {
             for net in halves(config.ipv6) {
                 netif::add_route(luid, net, 0)?;
@@ -144,7 +160,9 @@ impl Active {
             }
             Ok(())
         };
-        network().map_err(context("Не удалось направить трафик в VPN"))
+        network().map_err(context("Не удалось направить трафик в VPN"))?;
+        tracing::info!("routes and DNS lead into the VPN");
+        Ok(())
     }
 
     /// Reacts to a change of Wi-Fi, Ethernet or similar. Returns whether there
@@ -209,6 +227,7 @@ impl Active {
         })
         .await;
         drop(kill_switch);
+        tracing::info!("adapter, routes, DNS and kill switch are removed");
     }
 }
 

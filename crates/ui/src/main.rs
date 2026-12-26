@@ -47,6 +47,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // The demo shows made-up events, which would only confuse in a log.
+    if !demo {
+        let _ = vpn_log::dir_beside_exe().and_then(|dir| vpn_log::to_file(&dir, "ui"));
+    }
+
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .with_winit_window_attributes_hook(|attrs| {
@@ -84,7 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend: Box<dyn Backend> = if demo {
         Box::new(demo::Demo::new(sink))
     } else {
-        Box::new(client::Client::start(sink)?)
+        // The permission prompt must not appear out of nowhere.
+        Box::new(client::Client::start(sink, !has("--minimized"))?)
     };
     let weak = window.as_weak();
     let _controller = Controller::start(window, backend, tray);
@@ -97,5 +103,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     slint::run_event_loop_until_quit()?;
     Controller::stop();
+    tracing::info!("interface closed");
     Ok(())
 }

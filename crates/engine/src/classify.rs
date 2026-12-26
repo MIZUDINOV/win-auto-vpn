@@ -1,6 +1,6 @@
 //! Finds the process behind a new connection and its verdict.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ const MAX_ANCESTORS: usize = 8;
 /// Longer than Windows keeps repeating one DNS question.
 const NAME_MEMORY: Duration = Duration::from_secs(30);
 const MAX_NAMES: usize = 4096;
+const MAX_SEEN: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
@@ -22,11 +23,16 @@ pub struct Owner {
     pub verdict: Verdict,
 }
 
+/// Protocol and program; `None` stands for all unknown programs.
+type Seen = (&'static str, Option<ProcessKey>);
+
 #[derive(Clone)]
 pub struct Classifier {
     table: Arc<Mutex<ProcessTable>>,
     /// Names that direct programs have looked up lately.
     names: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Processes whose first connection is in the log already.
+    seen: Arc<Mutex<HashSet<Seen>>>,
 }
 
 impl Classifier {
@@ -34,6 +40,7 @@ impl Classifier {
         Self {
             table,
             names: Arc::default(),
+            seen: Arc::default(),
         }
     }
 
@@ -70,13 +77,37 @@ impl Classifier {
     }
 
     pub fn tcp(&self, local: SocketAddr, remote: SocketAddr) -> Option<Owner> {
-        let pid = owner::tcp(local, remote).ok()??;
-        self.process(pid)
+        let pid = owner::tcp(local, remote).ok().flatten();
+        self.logged("TCP", pid)
     }
 
     pub fn udp(&self, local: SocketAddr) -> Option<Owner> {
-        let pid = UdpSockets::read().ok()?.owner(local)?;
-        self.process(pid)
+        let pid = UdpSockets::read().ok().and_then(|s| s.owner(local));
+        self.logged("UDP", pid)
+    }
+
+    /// Writes down which way the first connection of every process goes.
+    fn logged(&self, protocol: &'static str, pid: Option<u32>) -> Option<Owner> {
+        let owner = pid.and_then(|pid| self.process(pid));
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() < MAX_SEEN && seen.insert((protocol, owner.map(|o| o.key))) {
+            drop(seen);
+            match owner {
+                Some(o) => {
+                    let path = self.lock().path(o.key.pid).map(str::to_owned);
+                    let path = path.as_deref().unwrap_or("unknown path");
+                    tracing::info!(
+                        "first {protocol} traffic: {:?}, pid {} {path}",
+                        o.verdict,
+                        o.key.pid
+                    );
+                }
+                None => tracing::info!(
+                    "first {protocol} traffic of an unknown program: Tunnel (logged once)"
+                ),
+            }
+        }
+        owner
     }
 
     /// `None` for anything uncertain; callers send that into the tunnel.

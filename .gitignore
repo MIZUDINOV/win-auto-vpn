@@ -1,5 +1,38 @@
+# Build output and packaged releases
 /target
-*.conf
-*.log
-wintun.dll
 /release
+*.exe
+*.dll
+
+# Logs, test results and dumps
+logs/
+*.log
+*.etl
+*.dmp
+results-*.csv
+
+# VPN profiles, keys and passwords: never commit these
+*.conf
+*.key
+*.pem
+*.pfx
+.env
+.env.*
+vm-credential.xml
+
+# Virtual machine images made for the lab
+*.iso
+*.vhdx
+*.avhdx
+*.apkovl.tar.gz
+
+# Temporary and personal files
+*.tmp
+*.bak
+*.orig
+__pycache__/
+.idea/
+.vscode/
+.claude/settings.local.json
+Thumbs.db
+Desktop.ini

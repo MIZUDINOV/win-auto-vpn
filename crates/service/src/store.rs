@@ -21,6 +21,11 @@ pub struct Config {
     pub ignored: Vec<String>,
     /// Related programs the user decided to keep in the VPN, by group.
     pub rejected: BTreeMap<String, BTreeSet<String>>,
+    /// Related programs the user accepted for groups that were removed since.
+    /// They come back together with the group.
+    pub confirmed: BTreeMap<String, BTreeSet<String>>,
+    /// Related programs found on this computer that wait for an answer.
+    pub found: BTreeMap<String, BTreeSet<String>>,
 }
 
 pub struct Store {
@@ -32,6 +37,11 @@ impl Store {
         Ok(Self {
             dir: storage::data_dir()?,
         })
+    }
+
+    #[cfg(test)]
+    pub fn at(dir: PathBuf) -> Self {
+        Self { dir }
     }
 
     pub fn log_dir(&self) -> PathBuf {

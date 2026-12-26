@@ -7,8 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use slint::{Timer, TimerMode};
 use vpn_core::games::{self, InstalledGame, Store};
-use vpn_core::rules::GroupSource;
-use vpn_core::{profile, wgconf};
+use vpn_core::wgconf;
 use vpn_ipc::*;
 
 use crate::backend::{Backend, BackendEvent, Sink};
@@ -44,51 +43,48 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn library() -> Vec<InstalledGame> {
-    [
-        (
-            Store::Steam,
-            "Deep Rock Galactic",
-            r"D:\Steam\steamapps\common\Deep Rock Galactic",
-        ),
-        (
-            Store::Steam,
-            "Counter-Strike 2",
-            r"D:\Steam\steamapps\common\Counter-Strike Global Offensive",
-        ),
-        (
-            Store::Epic,
-            "Rocket League",
-            r"C:\Program Files\Epic Games\rocketleague",
-        ),
-    ]
-    .map(|(store, name, dir)| InstalledGame {
+fn installed(store: Store, name: &str, dir: &str) -> InstalledGame {
+    InstalledGame {
         store,
         name: name.into(),
         dir: dir.into(),
-    })
-    .into()
+    }
+}
+
+fn library() -> Vec<InstalledGame> {
+    vec![
+        installed(
+            Store::Steam,
+            "Sample Quest",
+            r"D:\Steam\steamapps\common\Sample Quest",
+        ),
+        installed(
+            Store::Epic,
+            "Sample Arena",
+            r"C:\Program Files\Epic Games\SampleArena",
+        ),
+    ]
 }
 
 fn sample_groups() -> Vec<GroupView> {
-    profile::all()
-        .iter()
+    ["Sample Shooter", "Sample Royale", "Sample Blocks"]
+        .into_iter()
         .enumerate()
-        .map(|(i, p)| {
-            let mut group = p.to_group();
-            group.enabled = i != 3;
-            GroupView {
+        .filter_map(|(i, name)| {
+            let dir = format!(r"D:\Steam\steamapps\common\{name}");
+            let mut group = games::group_for_library(&installed(Store::Steam, name, &dir)).ok()?;
+            group.enabled = i != 2;
+            Some(GroupView {
                 group,
                 pids: if i < 2 { vec![1] } else { vec![] },
                 direct: i == 0,
                 pending_restart: i == 1,
-                verified: p.verified,
                 candidates: if i == 1 {
-                    vec![r"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\EABackgroundService.exe".into()]
+                    vec![r"C:\Program Files\Sample Guard\guard-service.exe".into()]
                 } else {
                     vec![]
                 },
-            }
+            })
         })
         .collect()
 }
@@ -124,6 +120,8 @@ fn scene_state(index: usize) -> AppState {
             library: library(),
             ..AppState::default()
         },
+        // What appears once the service has been started.
+        3 => idle(Connection::Disconnected),
         4 => idle(Connection::Error {
             text: "Сервер vpn.example.com не отвечает. Проверьте интернет или импортируйте новый профиль.".into(),
         }),
@@ -205,13 +203,11 @@ impl Demo {
                     self.error("Эта игра уже в списке");
                     return;
                 }
-                let verified = !matches!(group.source, GroupSource::Profile(_));
                 i.state.groups.push(GroupView {
                     group,
                     pids: vec![],
                     direct: false,
                     pending_restart: false,
-                    verified,
                     candidates: vec![],
                 });
             }
@@ -232,8 +228,14 @@ impl Backend for Demo {
         match msg {
             ClientMsg::Hello { .. } | ClientMsg::RescanLibrary => {}
             ClientMsg::Connect => {
-                self.inner.borrow_mut().state.connection = Connection::Connecting;
-                self.later(|| Connection::Connected { since_unix: now() });
+                let mut i = self.inner.borrow_mut();
+                if i.state.profile.is_none() {
+                    i.state.connection = Connection::NoTunnel;
+                } else {
+                    i.state.connection = Connection::Connecting;
+                    drop(i);
+                    self.later(|| Connection::Connected { since_unix: now() });
+                }
             }
             ClientMsg::Disconnect { mode } => {
                 let after = mode == DisconnectMode::AfterGames;
@@ -249,11 +251,13 @@ impl Backend for Demo {
             ClientMsg::ImportProfile { name, text } => match wgconf::parse(&text) {
                 Err(e) => self.error(e.to_string()),
                 Ok(c) => {
-                    self.inner.borrow_mut().state.profile = Some(ProfileView {
+                    let mut i = self.inner.borrow_mut();
+                    i.state.profile = Some(ProfileView {
                         name,
                         endpoint: format!("{}:{}", c.endpoint.host, c.endpoint.port),
                         ipv6: c.ipv6,
                     });
+                    i.state.connection = Connection::Disconnected;
                 }
             },
             ClientMsg::RemoveProfile => {
@@ -302,6 +306,12 @@ impl Backend for Demo {
                     }
                 }
             }
+            ClientMsg::RemoveProgram { group, path } => {
+                let mut i = self.inner.borrow_mut();
+                if let Some(g) = i.state.groups.iter_mut().find(|g| g.group.id == group) {
+                    g.group.rules.retain(|r| r.matcher.value() != path);
+                }
+            }
             ClientMsg::AnswerOffer { answer, .. } => match answer {
                 OfferAnswer::Exclude => {
                     self.add(games::group_for_exe(SAMPLE_PATH));
@@ -325,6 +335,18 @@ impl Backend for Demo {
             ClientMsg::SetSettings(s) => self.inner.borrow_mut().state.settings = s,
         }
         self.publish();
+    }
+
+    /// Starts nothing: the made-up service just appears after a pause.
+    fn start_service(&self) {
+        (self.sink)(BackendEvent::Starting);
+        let (weak, sink) = (Rc::downgrade(&self.inner), self.sink.clone());
+        Timer::single_shot(Duration::from_millis(1200), move || {
+            let Some(inner) = weak.upgrade() else { return };
+            let mut i = inner.borrow_mut();
+            i.up = true;
+            publish(&i, &sink);
+        });
     }
 
     /// Only edits the demo state: the PIDs here are made up.

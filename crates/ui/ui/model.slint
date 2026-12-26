@@ -1,4 +1,4 @@
-export enum Phase { off, connecting, on, reconnecting, disconnecting, waiting, error, no-service, no-profile }
+export enum Phase { off, connecting, on, reconnecting, disconnecting, waiting, error, no-service, starting, no-profile, no-tunnel }
 
 export struct GameItem {
     id: string,
@@ -8,15 +8,21 @@ export struct GameItem {
     pending: bool,
     direct: bool,
     running: bool,
-    verified: bool,
 }
 
-export struct MemberItem { path: string, role: string }
+export struct MemberItem {
+    path: string,
+    role: string,
+    // The user added it to the group and may take it back.
+    removable: bool,
+}
 export struct FoundItem { name: string, store: string, dir: string }
 
 export global App {
     in property <Phase> phase: no-service;
     in property <string> error-text;
+    // Why the service could not be started; empty if unknown.
+    in property <string> service-note;
     in property <string> uptime;
     in property <string> profile-name;
     in property <string> profile-endpoint;
@@ -65,10 +71,12 @@ export global App {
     callback remove-game(string);
     callback open(string);
     callback answer-candidate(string, string, bool);
+    callback remove-program(/* group */ string, /* path */ string);
     callback restart(string);
     callback unignore(string);
     callback set-settings(/* lan */ bool, /* boot */ bool);
     callback search-changed();
+    callback open-logs();
     callback demo-scene(int);
     callback demo-offer();
     callback demo-theme();

@@ -33,6 +33,7 @@ pub const PEER_V4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 pub const LISTENER_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x9c21, 0x5e0b, 0, 0, 0, 0, 1);
 pub const PEER_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x9c21, 0x5e0b, 0, 0, 0, 0, 2);
 
+const MAX_LOGGED_FAILURES: u64 = 100;
 const FIRST_PORT: u16 = 10_000;
 const LAST_PORT: u16 = 60_000;
 /// Time for Windows to complete the local handshake.
@@ -257,6 +258,11 @@ impl DirectTcp {
                 Err(e) => {
                     nat.remove(id.0, port);
                     drop(nat);
+                    this.stats.direct_failures.add(1);
+                    // Enough to see a pattern without filling the disk.
+                    if this.stats.direct_failures.get() <= MAX_LOGGED_FAILURES {
+                        tracing::warn!("direct TCP to {dst} failed: {e}");
+                    }
                     // A timeout stays silent, as it would on a real network.
                     if e.kind() != io::ErrorKind::TimedOut {
                         this.tun.send(&packet::tcp_reset(dst, src, seq));

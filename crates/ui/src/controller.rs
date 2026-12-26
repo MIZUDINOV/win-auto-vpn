@@ -1,6 +1,6 @@
 //! Turns service state into view models and user actions into messages.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,6 +17,29 @@ use crate::{App, FoundItem, GameItem, MainWindow, MemberItem, OfferWindow, Phase
 /// Gap between the popup and the screen edge, in logical pixels.
 const OFFER_MARGIN: f32 = 16.0;
 
+/// How the last attempt to start the service went.
+#[derive(Default)]
+enum Launch {
+    #[default]
+    None,
+    Running,
+    Failed(String),
+}
+
+/// What the big button does in a given situation.
+#[derive(Debug, PartialEq, Eq)]
+enum Toggle {
+    Nothing,
+    StartService,
+    /// `ask`: a running game would lose its connection.
+    Connect {
+        ask: bool,
+    },
+    Disconnect {
+        ask: bool,
+    },
+}
+
 pub struct Controller {
     window: MainWindow,
     /// Created anew for every offer: only the first show of a window can be
@@ -26,6 +49,9 @@ pub struct Controller {
     tray: RefCell<Option<Tray>>,
     /// `None` while the service is unreachable.
     state: RefCell<Option<AppState>>,
+    launch: RefCell<Launch>,
+    /// The button was pressed while the service was not running.
+    connect_after_start: Cell<bool>,
     offers: RefCell<VecDeque<Offer>>,
     showing: RefCell<Option<Offer>>,
     toast_timer: Timer,
@@ -54,6 +80,8 @@ impl Controller {
             backend,
             tray: RefCell::new(tray),
             state: RefCell::new(None),
+            launch: RefCell::default(),
+            connect_after_start: Cell::default(),
             offers: RefCell::default(),
             showing: RefCell::default(),
             toast_timer: Timer::default(),
@@ -87,10 +115,28 @@ impl Controller {
                 self.render_traffic(Traffic::default());
                 self.render();
             }
+            BackendEvent::Starting => {
+                *self.launch.borrow_mut() = Launch::Running;
+                self.render();
+            }
+            BackendEvent::StartFailed(text) => {
+                // Another copy of the service may be the one that answers.
+                if self.state.borrow().is_none() {
+                    self.connect_after_start.set(false);
+                    *self.launch.borrow_mut() = Launch::Failed(text);
+                    self.render();
+                }
+            }
             BackendEvent::Msg(ServerMsg::Hello { .. }) => {}
             BackendEvent::Msg(ServerMsg::State(s)) => {
                 *self.state.borrow_mut() = Some(*s);
+                *self.launch.borrow_mut() = Launch::None;
                 self.render();
+                if self.connect_after_start.take()
+                    && matches!(toggle(self.state.borrow().as_ref()), Toggle::Connect { .. })
+                {
+                    self.toggle_connection();
+                }
             }
             BackendEvent::Msg(ServerMsg::Traffic(t)) => self.render_traffic(t),
             BackendEvent::Msg(ServerMsg::Offer(o)) => {
@@ -187,6 +233,12 @@ impl Controller {
                 accept,
             })
         });
+        on!(app, on_remove_program, |c, group, path| {
+            c.send(ClientMsg::RemoveProgram {
+                group: group.into(),
+                path: path.into(),
+            })
+        });
         on!(app, on_restart, |c, id| c.close_group(&id));
         on!(app, on_unignore, |c, path| c
             .send(ClientMsg::Unignore { path: path.into() }));
@@ -195,6 +247,12 @@ impl Controller {
                 allow_lan,
                 connect_on_boot,
             }))
+        });
+        on!(app, on_open_logs, |c| {
+            let opened = vpn_log::dir_beside_exe().and_then(|dir| win::open_dir(&dir));
+            if opened.is_err() {
+                c.toast("Не удалось открыть папку журнала");
+            }
         });
         on!(app, on_search_changed, |c| c.render());
         on!(app, on_demo_scene, |c, i| c
@@ -205,41 +263,35 @@ impl Controller {
     }
 
     fn send(&self, msg: ClientMsg) {
+        tracing::info!("to the service: {msg:?}");
         self.backend.send(msg);
     }
 
     // --- actions ---------------------------------------------------------
 
     fn toggle_connection(&self) {
-        let (msg, ask) = match &*self.state.borrow() {
-            None => return,
-            Some(s) => match s.connection {
-                Connection::Disconnected | Connection::Error { .. } if s.profile.is_none() => {
-                    return;
+        let action = toggle(self.state.borrow().as_ref());
+        tracing::info!("button: {action:?}");
+        match action {
+            Toggle::Nothing => {}
+            Toggle::StartService => {
+                if !matches!(*self.launch.borrow(), Launch::Running) {
+                    self.connect_after_start.set(true);
+                    self.backend.start_service();
                 }
-                Connection::Disconnected
-                | Connection::Error { .. }
-                | Connection::WaitingForGames => (
-                    ClientMsg::Connect,
-                    s.groups.iter().any(|g| !g.pids.is_empty()),
-                ),
-                Connection::Disconnecting => return,
-                _ => (
-                    ClientMsg::Disconnect {
-                        mode: DisconnectMode::Now,
-                    },
-                    s.groups.iter().any(|g| g.direct),
-                ),
-            },
-        };
-        if ask {
-            match msg {
-                ClientMsg::Connect => self.app().set_ask_connect(true),
-                _ => self.app().set_ask_disconnect(true),
             }
-            self.open_window();
-        } else {
-            self.send(msg);
+            Toggle::Connect { ask: true } => {
+                self.app().set_ask_connect(true);
+                self.open_window();
+            }
+            Toggle::Disconnect { ask: true } => {
+                self.app().set_ask_disconnect(true);
+                self.open_window();
+            }
+            Toggle::Connect { ask: false } => self.send(ClientMsg::Connect),
+            Toggle::Disconnect { ask: false } => self.send(ClientMsg::Disconnect {
+                mode: DisconnectMode::Now,
+            }),
         }
     }
 
@@ -372,6 +424,7 @@ impl Controller {
     // --- rendering -------------------------------------------------------
 
     fn toast(&self, text: &str) {
+        tracing::warn!("message shown: {text}");
         self.app().set_toast(text.into());
         let weak = self.window.as_weak();
         self.toast_timer
@@ -385,8 +438,15 @@ impl Controller {
     fn render(&self) {
         let app = self.app();
         let state = self.state.borrow();
-        let phase = phase(state.as_ref());
+        let phase = phase(state.as_ref(), &self.launch.borrow());
+        if app.get_phase() != phase {
+            tracing::info!("screen: {phase:?}");
+        }
         app.set_phase(phase);
+        app.set_service_note(match &*self.launch.borrow() {
+            Launch::Failed(text) => text.into(),
+            _ => SharedString::default(),
+        });
         self.render_tray(phase);
 
         let empty = AppState::default();
@@ -489,8 +549,10 @@ impl Controller {
                 Phase::Disconnecting => (Tint::Busy, "отключение", None),
                 Phase::Waiting => (Tint::Off, "выключен, игра напрямую", Some("Подключить")),
                 Phase::Error => (Tint::Error, "ошибка", Some("Подключить")),
-                Phase::NoService => (Tint::Error, "служба не запущена", None),
-                Phase::NoProfile => (Tint::Off, "нет профиля", None),
+                Phase::NoService => (Tint::Error, "служба не запущена", Some("Подключить")),
+                Phase::Starting => (Tint::Busy, "запуск", None),
+                Phase::NoProfile => (Tint::Off, "выключен, нет профиля", Some("Подключить")),
+                Phase::NoTunnel => (Tint::Busy, "включён без туннеля", Some("Отключить")),
                 Phase::Off => (Tint::Off, "не подключено", Some("Подключить")),
             };
             tray.update(tint, status, toggle);
@@ -512,11 +574,36 @@ fn place_offer(w: &OfferWindow, correction: f32) {
     }
 }
 
-fn phase(state: Option<&AppState>) -> Phase {
+fn toggle(state: Option<&AppState>) -> Toggle {
     let Some(s) = state else {
-        return Phase::NoService;
+        return Toggle::StartService;
+    };
+    match s.connection {
+        // Without a profile the network does not change, so games are safe.
+        Connection::Disconnected | Connection::Error { .. } | Connection::WaitingForGames => {
+            Toggle::Connect {
+                ask: s.profile.is_some() && s.groups.iter().any(|g| !g.pids.is_empty()),
+            }
+        }
+        Connection::Disconnecting => Toggle::Nothing,
+        Connection::Connecting
+        | Connection::Connected { .. }
+        | Connection::Reconnecting
+        | Connection::NoTunnel => Toggle::Disconnect {
+            ask: s.groups.iter().any(|g| g.direct),
+        },
+    }
+}
+
+fn phase(state: Option<&AppState>, launch: &Launch) -> Phase {
+    let Some(s) = state else {
+        return match launch {
+            Launch::Running => Phase::Starting,
+            _ => Phase::NoService,
+        };
     };
     match &s.connection {
+        Connection::NoTunnel => Phase::NoTunnel,
         Connection::Connected { .. } => Phase::On,
         Connection::Connecting => Phase::Connecting,
         Connection::Reconnecting => Phase::Reconnecting,
@@ -550,7 +637,6 @@ fn game_item(g: &GroupView) -> GameItem {
         pending: g.pending_restart,
         direct: g.direct,
         running: !g.pids.is_empty(),
-        verified: g.verified,
     }
 }
 
@@ -570,6 +656,7 @@ fn member_item(r: &ExeRule) -> MemberItem {
     MemberItem {
         path: path.into(),
         role: role.into(),
+        removable: r.role == Role::Other && matches!(r.matcher, Matcher::Path(_)),
     }
 }
 
@@ -591,4 +678,91 @@ fn rate(bytes: u64) -> SharedString {
         format!("{:.1} МБ/с", b / 1e6).replace('.', ",")
     };
     text.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(connection: Connection, profile: bool) -> AppState {
+        AppState {
+            connection,
+            profile: profile.then(|| ProfileView {
+                name: "Test".into(),
+                endpoint: "192.0.2.1:51820".into(),
+                ipv6: false,
+            }),
+            ..AppState::default()
+        }
+    }
+
+    fn with_game(mut s: AppState, direct: bool) -> AppState {
+        s.groups.push(GroupView {
+            group: vpn_core::games::group_for_exe(r"D:\Games\Test\game.exe").unwrap(),
+            pids: vec![1],
+            direct,
+            pending_restart: false,
+            candidates: vec![],
+        });
+        s
+    }
+
+    #[test]
+    fn button_works_without_a_profile() {
+        let off = state(Connection::Disconnected, false);
+        assert_eq!(toggle(Some(&off)), Toggle::Connect { ask: false });
+        // The network stays as it is, so there is nothing to warn about.
+        let game = with_game(off, false);
+        assert_eq!(toggle(Some(&game)), Toggle::Connect { ask: false });
+        let on = state(Connection::NoTunnel, false);
+        assert_eq!(toggle(Some(&on)), Toggle::Disconnect { ask: false });
+    }
+
+    #[test]
+    fn button_starts_a_missing_service() {
+        assert_eq!(toggle(None), Toggle::StartService);
+    }
+
+    #[test]
+    fn button_warns_about_running_games() {
+        let off = with_game(state(Connection::Disconnected, true), false);
+        assert_eq!(toggle(Some(&off)), Toggle::Connect { ask: true });
+        let on = with_game(state(Connection::Connected { since_unix: 0 }, true), true);
+        assert_eq!(toggle(Some(&on)), Toggle::Disconnect { ask: true });
+    }
+
+    #[test]
+    fn button_can_always_leave_an_unfinished_state() {
+        let error = Connection::Error { text: "x".into() };
+        assert_eq!(
+            toggle(Some(&state(error, true))),
+            Toggle::Connect { ask: false }
+        );
+        for c in [Connection::Connecting, Connection::Reconnecting] {
+            assert_eq!(
+                toggle(Some(&state(c, true))),
+                Toggle::Disconnect { ask: false }
+            );
+        }
+        let leaving = state(Connection::Disconnecting, true);
+        assert_eq!(toggle(Some(&leaving)), Toggle::Nothing);
+    }
+
+    #[test]
+    fn a_missing_tunnel_is_never_shown_as_protected() {
+        let p = |s: &AppState| phase(Some(s), &Launch::None);
+        assert_eq!(p(&state(Connection::NoTunnel, false)), Phase::NoTunnel);
+        assert_eq!(p(&state(Connection::Disconnected, false)), Phase::NoProfile);
+        assert_eq!(p(&state(Connection::Disconnected, true)), Phase::Off);
+    }
+
+    #[test]
+    fn start_of_the_service_is_shown_until_it_answers() {
+        assert_eq!(phase(None, &Launch::None), Phase::NoService);
+        assert_eq!(phase(None, &Launch::Running), Phase::Starting);
+        let failed = Launch::Failed("x".into());
+        assert_eq!(phase(None, &failed), Phase::NoService);
+        let off = state(Connection::Disconnected, true);
+        assert_eq!(phase(Some(&off), &Launch::Running), Phase::Off);
+    }
 }

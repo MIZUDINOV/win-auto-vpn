@@ -2,19 +2,24 @@
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, HANDLE, HWND, LPARAM, RECT,
+    WAIT_OBJECT_0, WPARAM,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SEE_MASK_NOASYNC,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHQueryUserNotificationState, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowLongPtrW,
+    PostMessageW, SPI_GETWORKAREA, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowLongPtrW,
     SystemParametersInfoW, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 /// Held for the lifetime of the process; Windows releases it on exit.
 pub struct SingleInstance(#[allow(dead_code)] HANDLE);
@@ -26,6 +31,74 @@ pub fn single_instance() -> Option<SingleInstance> {
         let handle = CreateMutexW(None, false, w!("Local\\VpnUiSingleInstance")).ok()?;
         (GetLastError() != ERROR_ALREADY_EXISTS).then_some(SingleInstance(handle))
     }
+}
+
+/// Shows a folder in Explorer.
+pub fn open_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let explorer = std::path::Path::new(&windows).join("explorer.exe");
+    std::process::Command::new(explorer).arg(dir).spawn()?;
+    Ok(())
+}
+
+const SERVICE_EXE: &str = "vpn-service.exe";
+/// How long a started service may take to answer.
+const START_LIMIT_MS: u32 = 15_000;
+
+/// Starts the service that lies next to this program, with administrator
+/// rights and without a window. Returns `Ok` when it is still running after
+/// `START_LIMIT_MS`; blocks until then, so it needs a thread of its own.
+pub fn start_service() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Не удалось найти папку программы: {e}"))?
+        .with_file_name(SERVICE_EXE);
+    if !exe.is_file() {
+        return Err(format!("Рядом с программой нет файла {SERVICE_EXE}"));
+    }
+    let file = HSTRING::from(exe.as_path());
+    let dir = HSTRING::from(exe.parent().unwrap_or(&exe));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: w!("--allow-network-changes --background"),
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: all strings outlive the call, and COM is released on the same
+    // thread only if it was initialised here.
+    let started = unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let started = ShellExecuteExW(&mut info);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        started
+    };
+    if let Err(e) = started {
+        return Err(if e.code() == ERROR_CANCELLED.to_hresult() {
+            "Без разрешения администратора служба не запустится".into()
+        } else {
+            format!("Не удалось запустить службу: {}", e.message())
+        });
+    }
+    // SAFETY: SEE_MASK_NOCLOSEPROCESS makes the handle ours. It may be null,
+    // in which case the wait fails at once and there is nothing to close.
+    let ended = unsafe {
+        let ended = WaitForSingleObject(info.hProcess, START_LIMIT_MS) == WAIT_OBJECT_0;
+        if !info.hProcess.is_invalid() {
+            let _ = CloseHandle(info.hProcess);
+        }
+        ended
+    };
+    if ended {
+        return Err(
+            "Служба сразу остановилась. Подробности в папке logs рядом с программой".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Whether a popup would cover a full-screen game or a presentation.

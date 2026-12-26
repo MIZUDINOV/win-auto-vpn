@@ -29,6 +29,14 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// Install directory of the Steam game that `path` (normalised) belongs to.
+pub fn steam_game_dir(path: &str) -> Option<&str> {
+    const COMMON: &str = r"\steamapps\common\";
+    let start = path.find(COMMON)? + COMMON.len();
+    let len = path[start..].find('\\')?;
+    Some(&path[..start + len])
+}
+
 /// Whether `path` (normalised) is inside `dir` (normalised).
 pub fn is_inside(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir)

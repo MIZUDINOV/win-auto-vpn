@@ -28,7 +28,7 @@ pub enum Matcher {
     Path(String),
     /// Every executable below a game's install directory.
     Dir(String),
-    /// Trailing path components, e.g. `riot vanguard\vgc.exe`.
+    /// Trailing path components, e.g. `some guard\service.exe`.
     /// Always at least two components, so a bare file name never matches.
     Suffix(String),
 }
@@ -68,7 +68,8 @@ impl Matcher {
         }
     }
 
-    fn matches(&self, path: &str) -> bool {
+    /// `path` must be normalised.
+    pub fn matches(&self, path: &str) -> bool {
         match self {
             Self::Path(p) => path == p,
             Self::Dir(d) => paths::is_inside(path, d),
@@ -110,7 +111,7 @@ pub struct ExeRule {
 #[serde(rename_all = "lowercase")]
 pub enum GroupSource {
     Manual,
-    /// Id of a built-in game profile.
+    /// Only in settings saved by versions that had built-in game lists.
     Profile(String),
     Library,
 }
@@ -208,6 +209,8 @@ pub struct Decision {
     pub group: Option<String>,
     /// Whether children of this process become direct as well.
     pub propagates: bool,
+    /// Install directory of the game that this process is a part of.
+    pub game_dir: Option<String>,
 }
 
 impl Decision {
@@ -215,24 +218,51 @@ impl Decision {
         verdict: Verdict::Tunnel,
         group: None,
         propagates: false,
+        game_dir: None,
     };
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Policy {
     groups: Vec<ExclusionGroup>,
+    /// Groups that are switched off. Their programs stay in the tunnel even if
+    /// an excluded launcher starts them.
+    disabled: Vec<ExclusionGroup>,
+    /// Normalised install directories of known games.
+    game_dirs: Vec<String>,
 }
 
 impl Policy {
     /// Invalid groups are dropped: their traffic stays in the tunnel.
     pub fn new(groups: &[ExclusionGroup]) -> Self {
+        let (groups, disabled) = groups
+            .iter()
+            .filter_map(|g| g.validated().ok())
+            .partition(|g| g.enabled);
         Self {
-            groups: groups
-                .iter()
-                .filter(|g| g.enabled)
-                .filter_map(|g| g.validated().ok())
-                .collect(),
+            groups,
+            disabled,
+            game_dirs: Vec::new(),
         }
+    }
+
+    /// Makes every installed game a matter of its own: excluding the launcher
+    /// does not exclude the games it starts.
+    pub fn with_games<'a>(mut self, dirs: impl IntoIterator<Item = &'a str>) -> Self {
+        self.game_dirs = dirs.into_iter().map(paths::normalize).collect();
+        self
+    }
+
+    fn game_dir(&self, path: &str) -> Option<String> {
+        // Covers Steam games that were installed after the last scan.
+        paths::steam_game_dir(path)
+            .or_else(|| {
+                self.game_dirs
+                    .iter()
+                    .find(|d| paths::is_inside(path, d))
+                    .map(String::as_str)
+            })
+            .map(str::to_owned)
     }
 
     /// `path` must be normalised. An unknown path always means the tunnel.
@@ -257,8 +287,17 @@ impl Policy {
                 verdict: Verdict::Direct,
                 group: Some(group.id.clone()),
                 propagates: rule.inherit,
+                game_dir: self.game_dir(path),
             };
         }
+        if self
+            .disabled
+            .iter()
+            .any(|g| g.rules.iter().any(|r| r.matcher.matches(path)))
+        {
+            return Decision::TUNNEL;
+        }
+        let game_dir = self.game_dir(path);
 
         match parent {
             // A launcher that outlives its group must not keep spreading it.
@@ -266,6 +305,7 @@ impl Policy {
                 if p.verdict == Verdict::Direct
                     && p.propagates
                     && !is_browser(path)
+                    && (game_dir.is_none() || game_dir == p.game_dir)
                     && p.group.as_deref().is_some_and(|g| self.has_group(g)) =>
             {
                 p.clone()
@@ -289,5 +329,77 @@ impl Policy {
                 .find(|r| kind(&r.matcher) && r.matcher.matches(path))
                 .map(|r| (g, r))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::games::{InstalledGame, Store, group_for_exe, group_for_library};
+
+    const STEAM: &str = r"d:\steam\steam.exe";
+    const HELPER: &str = r"d:\steam\bin\cef\steamwebhelper.exe";
+    const RACE: &str = r"d:\steam\steamapps\common\race\race.exe";
+    const RACE_CHILD: &str = r"d:\steam\steamapps\common\race\bin\child.exe";
+    const EPIC_GAME: &str = r"d:\epic\ball\ball.exe";
+
+    fn race_group() -> ExclusionGroup {
+        group_for_library(&InstalledGame {
+            store: Store::Steam,
+            name: "Race".into(),
+            dir: r"D:\Steam\steamapps\common\Race".into(),
+        })
+        .unwrap()
+    }
+
+    /// Verdict of the last program when each one is started by the previous.
+    fn chain(policy: &Policy, paths: &[&str]) -> Verdict {
+        let mut last = Decision::TUNNEL;
+        for path in paths {
+            last = policy.decide(Some(path), Some(&last));
+        }
+        last.verdict
+    }
+
+    #[test]
+    fn excluded_steam_does_not_take_its_games_along() {
+        let policy = Policy::new(&[group_for_exe(STEAM).unwrap()]).with_games([r"D:\Epic\Ball"]);
+        assert_eq!(chain(&policy, &[STEAM]), Verdict::Direct);
+        assert_eq!(chain(&policy, &[STEAM, HELPER]), Verdict::Direct);
+        assert_eq!(chain(&policy, &[STEAM, RACE]), Verdict::Tunnel);
+        assert_eq!(chain(&policy, &[STEAM, RACE, RACE_CHILD]), Verdict::Tunnel);
+        assert_eq!(chain(&policy, &[STEAM, EPIC_GAME]), Verdict::Tunnel);
+    }
+
+    #[test]
+    fn a_game_follows_its_own_switch() {
+        let steam = group_for_exe(STEAM).unwrap();
+        let mut race = race_group();
+        let on = Policy::new(&[steam.clone(), race.clone()]);
+        assert_eq!(chain(&on, &[STEAM, RACE]), Verdict::Direct);
+        race.enabled = false;
+        let off = Policy::new(&[steam, race]);
+        assert_eq!(chain(&off, &[STEAM, RACE]), Verdict::Tunnel);
+        assert_eq!(chain(&off, &[STEAM, HELPER]), Verdict::Direct);
+    }
+
+    #[test]
+    fn a_switched_off_program_outside_of_a_library_stays_in_the_tunnel() {
+        let tool = r"c:\tools\tool.exe";
+        let steam = group_for_exe(STEAM).unwrap();
+        let mut group = group_for_exe(tool).unwrap();
+        group.enabled = false;
+        let policy = Policy::new(&[steam, group]);
+        assert_eq!(chain(&policy, &[STEAM, tool]), Verdict::Tunnel);
+    }
+
+    #[test]
+    fn a_game_added_by_its_exe_still_covers_its_own_children() {
+        let policy = Policy::new(&[group_for_exe(RACE).unwrap()]);
+        let outside = r"c:\program files\voice\voice.exe";
+        assert_eq!(chain(&policy, &[STEAM, RACE, RACE_CHILD]), Verdict::Direct);
+        assert_eq!(chain(&policy, &[RACE, outside]), Verdict::Direct);
+        let other = r"d:\steam\steamapps\common\other\other.exe";
+        assert_eq!(chain(&policy, &[RACE, other]), Verdict::Tunnel);
     }
 }

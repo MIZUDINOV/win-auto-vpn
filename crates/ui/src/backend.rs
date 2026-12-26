@@ -8,6 +8,10 @@ use vpn_ipc::{ClientMsg, ServerMsg};
 pub enum BackendEvent {
     /// The service cannot be reached.
     Down,
+    /// The service is being started; Windows may be asking for permission.
+    Starting,
+    /// The service was started but has ended or does not answer.
+    StartFailed(String),
     Msg(ServerMsg),
 }
 
@@ -16,6 +20,9 @@ pub type Sink = Arc<dyn Fn(BackendEvent) + Send + Sync>;
 
 pub trait Backend {
     fn send(&self, msg: ClientMsg);
+
+    /// Starts the service. Reports `Starting` and, on failure, `StartFailed`.
+    fn start_service(&self);
 
     /// Asks the windows of these processes to close, like the × button does.
     fn close_game(&self, pids: &[u32]);

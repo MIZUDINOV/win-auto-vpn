@@ -1,10 +1,9 @@
-//! Platform-independent logic: exclusion rules, per-process verdicts, game
-//! profiles and WireGuard configuration parsing.
+//! Platform-independent logic: exclusion rules, per-process verdicts, games
+//! and WireGuard configuration parsing.
 
 pub mod games;
 pub mod paths;
 pub mod process;
-pub mod profile;
 pub mod rules;
 pub mod wgconf;
 

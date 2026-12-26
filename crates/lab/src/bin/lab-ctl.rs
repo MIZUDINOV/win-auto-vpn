@@ -80,6 +80,7 @@ fn name(s: &AppState) -> &'static str {
         Connection::Disconnecting => "disconnecting",
         Connection::WaitingForGames => "games",
         Connection::Error { .. } => "error",
+        Connection::NoTunnel => "no-tunnel",
     }
 }
 

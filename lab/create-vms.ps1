@@ -1,8 +1,9 @@
-# Creates the two lab virtual machines in G:\VpnLab. Run as administrator.
+# Creates the two lab virtual machines in the lab folder, by default the one
+# this script lies in. Run as administrator.
 # Adds a private virtual switch, which has no adapter on this computer.
 param(
     [Parameter(Mandatory)][string]$WindowsIso,
-    [string]$Lab = 'G:\VpnLab'
+    [string]$Lab = $PSScriptRoot
 )
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $WindowsIso)) { throw "No such file: $WindowsIso" }

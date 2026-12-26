@@ -19,6 +19,7 @@ use crate::egress::Egress;
 use crate::packet;
 use crate::stats::Stats;
 
+const MAX_LOGGED_FAILURES: u64 = 100;
 const IDLE: Duration = Duration::from_secs(180);
 /// After this pause the owner is checked again before the next packet.
 const RECHECK: Duration = Duration::from_millis(500);
@@ -126,7 +127,10 @@ impl DirectUdp {
             match self.open(local) {
                 Ok(r) => e.relay = Some(r),
                 Err(err) => {
-                    tracing::debug!("direct UDP socket: {err}");
+                    self.stats.direct_failures.add(1);
+                    if self.stats.direct_failures.get() <= MAX_LOGGED_FAILURES {
+                        tracing::warn!("direct UDP socket: {err}");
+                    }
                     return;
                 }
             }

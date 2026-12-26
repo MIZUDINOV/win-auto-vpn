@@ -22,11 +22,16 @@ use store::Store;
 
 const SERVICE_NAME: &str = "VpnService";
 const ALLOW_FLAG: &str = "--allow-network-changes";
+const BACKGROUND_FLAG: &str = "--background";
+const LOG_NAME: &str = "service";
 
 const HELP: &str = "\
 Служба VPN. Обычно её запускает диспетчер служб Windows (аргумент --service).
 
   --allow-network-changes   запустить в этой консоли, нужны права администратора
+  --allow-network-changes --background
+                            так службу запускает окно программы: журнал пишется
+                            в папку logs рядом, без окна и VPN служба сама завершится
 
 В этом режиме программа меняет маршруты, DNS и правила фильтрации трафика.
 Без аргументов она ничего не делает.";
@@ -41,6 +46,7 @@ fn main() -> io::Result<()> {
             service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(io::Error::other)
         }
         [ALLOW_FLAG] => run_in_console(),
+        [ALLOW_FLAG, BACKGROUND_FLAG] => run_in_background(),
         _ => {
             println!("{HELP}");
             Ok(())
@@ -55,16 +61,44 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 }
 
 fn run_in_console() -> io::Result<()> {
-    tracing_subscriber::fmt().init();
+    vpn_log::to_console();
     let store = Store::open()?;
     let (stop, stopped) = oneshot::channel();
-    runtime()?.block_on(async {
+    let result = runtime()?.block_on(async {
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
             let _ = stop.send(());
         });
-        app::run(store, stopped).await
-    })
+        app::run(store, stopped, false).await
+    });
+    log_end(&result);
+    result
+}
+
+/// Started by the interface. Nobody sees this process, so it ends by itself
+/// once it has neither a client nor a VPN to keep up.
+fn run_in_background() -> io::Result<()> {
+    // First of all, so that every later failure can be found in the log.
+    let logged = vpn_log::dir_beside_exe().and_then(|dir| vpn_log::to_file(&dir, LOG_NAME));
+    let result = (|| {
+        let store = Store::open()?;
+        if let Err(e) = logged {
+            vpn_log::to_file(&store.log_dir(), LOG_NAME)?;
+            tracing::warn!("cannot write next to the program: {e}");
+        }
+        // Dropping the sender would count as a request to stop.
+        let (_stop, stopped) = oneshot::channel();
+        runtime()?.block_on(app::run(store, stopped, true))
+    })();
+    log_end(&result);
+    result
+}
+
+fn log_end(result: &io::Result<()>) {
+    match result {
+        Ok(()) => tracing::info!("service stopped"),
+        Err(e) => tracing::error!("service failed: {e}"),
+    }
 }
 
 fn service_main(_args: Vec<OsString>) {
@@ -107,21 +141,12 @@ fn run_as_service() -> Result<(), Box<dyn std::error::Error>> {
     report(ServiceState::StartPending, 0)?;
     let result = (|| {
         let store = Store::open()?;
-        let logs = tracing_appender::rolling::Builder::new()
-            .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .filename_prefix("service")
-            .filename_suffix("log")
-            .max_log_files(5)
-            .build(store.log_dir())
-            .map_err(io::Error::other)?;
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(Mutex::new(logs))
-            .init();
+        vpn_log::to_file(&store.log_dir(), LOG_NAME)?;
         let runtime = runtime()?;
         report(ServiceState::Running, 0).map_err(io::Error::other)?;
-        runtime.block_on(app::run(store, stopped))
+        runtime.block_on(app::run(store, stopped, false))
     })();
+    log_end(&result);
     // A non-zero code lets the service manager restart the service.
     report(ServiceState::Stopped, u32::from(result.is_err()))?;
     Ok(result?)

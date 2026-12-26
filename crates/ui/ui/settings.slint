@@ -62,6 +62,19 @@ export component SettingsPage inherits VerticalLayout {
                 }
             }
 
+            SectionTitle { text: "Журнал"; }
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    Note { text: "Запуск, подключение, исключения и ошибки. Ключа VPN в журнале нет, но есть адрес сервера и пути к программам."; }
+                    HorizontalLayout {
+                        alignment: start;
+                        Btn { text: "Открыть папку"; enabled: !App.demo; clicked => { App.open-logs(); } }
+                    }
+                }
+            }
+
             SectionTitle { text: "О программе"; }
             Card {
                 VerticalLayout {

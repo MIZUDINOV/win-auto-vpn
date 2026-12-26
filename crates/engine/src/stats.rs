@@ -9,6 +9,8 @@ pub struct Stats {
     pub server_datagrams: Counter,
     pub direct_up: Counter,
     pub direct_down: Counter,
+    /// Direct connections that could not be made; a number, not bytes.
+    pub direct_failures: Counter,
 }
 
 #[derive(Default)]

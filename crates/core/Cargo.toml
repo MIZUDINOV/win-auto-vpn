@@ -14,5 +14,4 @@ base64 = "0.23.1"
 ipnet = { version = "2.12.3", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.24"
-toml = "1.2.3"
 zeroize = { version = "1.9.2", features = ["derive"] }

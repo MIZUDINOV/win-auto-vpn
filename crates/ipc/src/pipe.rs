@@ -8,7 +8,9 @@ use std::ffi::c_void;
 use std::io;
 
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions};
-use windows::Win32::Foundation::{ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree, WIN32_ERROR,
+};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_KERNEL_OBJECT,
@@ -98,8 +100,18 @@ pub fn connect() -> io::Result<NamedPipeClient> {
 }
 
 pub fn is_busy(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(ERROR_PIPE_BUSY.to_hresult().0)
-        || e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32)
+    is(e, ERROR_PIPE_BUSY)
+}
+
+/// Nobody has created the pipe: the service is not running.
+pub fn is_missing(e: &io::Error) -> bool {
+    is(e, ERROR_FILE_NOT_FOUND)
+}
+
+/// The code arrives as it is or wrapped into an HRESULT.
+fn is(e: &io::Error, code: WIN32_ERROR) -> bool {
+    e.raw_os_error()
+        .is_some_and(|raw| raw == code.to_hresult().0 || raw == code.0 as i32)
 }
 
 /// An ordinary user cannot create objects owned by SYSTEM or administrators.
@@ -122,5 +134,19 @@ fn is_owned_by_system(pipe: HANDLE) -> io::Result<bool> {
         .ok()?;
         Ok(IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
             || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_and_busy_pipes_are_told_apart() {
+        let wrapped = |code: WIN32_ERROR| io::Error::from(windows::core::Error::from(code));
+        assert!(is_missing(&wrapped(ERROR_FILE_NOT_FOUND)));
+        assert!(!is_missing(&wrapped(ERROR_PIPE_BUSY)));
+        assert!(is_busy(&wrapped(ERROR_PIPE_BUSY)));
+        assert!(is_missing(&io::Error::from_raw_os_error(2)));
     }
 }

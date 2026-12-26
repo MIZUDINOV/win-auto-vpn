@@ -20,8 +20,12 @@ pub enum Request {
 
 pub type Events = broadcast::Sender<Arc<ServerMsg>>;
 
-pub async fn run(requests: mpsc::Sender<Request>, events: Events) -> io::Result<()> {
-    let mut next = pipe::create_server(true)?;
+/// `next` is the first instance of the pipe.
+pub async fn run(
+    mut next: NamedPipeServer,
+    requests: mpsc::Sender<Request>,
+    events: Events,
+) -> io::Result<()> {
     loop {
         if let Err(e) = next.connect().await {
             tracing::warn!("pipe connect: {e}");
@@ -29,8 +33,10 @@ pub async fn run(requests: mpsc::Sender<Request>, events: Events) -> io::Result<
             let (requests, events) = (requests.clone(), events.subscribe());
             let client = next;
             tokio::spawn(async move {
-                if let Err(e) = serve(client, requests, events).await {
-                    tracing::debug!("client left: {e}");
+                tracing::info!("interface connected");
+                match serve(client, requests, events).await {
+                    Ok(()) => tracing::info!("interface left"),
+                    Err(e) => tracing::info!("interface left: {e}"),
                 }
             });
         }
