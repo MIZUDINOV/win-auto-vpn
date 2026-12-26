@@ -1,40 +1,161 @@
-import { ComboBox, Palette } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { App, Phase, GameItem, MemberItem, FoundItem } from "model.slint";
-import { Btn, Card, Label, Note } from "widgets.slint";
+import { App, Phase, GameItem, MemberItem, FoundItem, Status, ThemeMode } from "model.slint";
+import { Btn, Icon, IconBtn, Note, Press, SectionTitle } from "widgets.slint";
 import { HomePage } from "home.slint";
 import { GamesPage } from "games.slint";
 import { SettingsPage } from "settings.slint";
 import { OfferWindow } from "offer.slint";
 
-export { App, Phase, GameItem, MemberItem, FoundItem, Theme, OfferWindow }
+export { App, Phase, ThemeMode, GameItem, MemberItem, FoundItem, Theme, OfferWindow }
 
-component Tab inherits Rectangle {
+component RailTab inherits Press {
     in property <string> text;
+    in property <image> icon;
     in property <int> index;
+    in property <int> badge;
     property <bool> current: App.page == index;
+
     accessible-role: tab;
-    accessible-label: root.text;
-    accessible-action-default => { App.page = root.index; }
-    height: 48px;
-    horizontal-stretch: 1;
-    background: touch.has-hover && !current ? Theme.surface-hover : transparent;
-    Rectangle { y: 0; height: 2px; width: 100%; background: root.current ? Theme.text : transparent; }
+    label: badge > 0 ? text + ", ждут перезапуска: " + badge : text;
+    height: 64px;
+    border-radius: 12px;
+    clicked => { App.page = root.index; }
+
+    // Marks the open page, grows a little under the mouse.
+    Rectangle {
+        x: -4px;
+        y: 22px - self.height / 2;
+        width: 4px;
+        height: root.current ? 32px : (root.hover ? 14px : 0px);
+        border-radius: 2px;
+        background: Theme.text;
+        animate height { duration: 160ms; easing: ease-out; }
+    }
+    plate := Rectangle {
+        y: 2px;
+        width: 44px;
+        height: 40px;
+        border-radius: root.current || root.hover ? 13px : 20px;
+        background: root.current ? Theme.accent : (root.hover ? Theme.raised-hover : Theme.surface);
+        animate background, border-radius { duration: 160ms; easing: ease-out; }
+        Icon { width: 22px; height: 22px; source: root.icon; tint: root.current ? Theme.on-accent : Theme.text; }
+    }
+    if root.badge > 0: Rectangle {
+        x: plate.x + plate.width - 12px;
+        y: 0px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: Theme.direct;
+        border-width: 2px;
+        border-color: Theme.rail;
+        Text { text: root.badge > 9 ? "9+" : root.badge; color: Theme.on-tint; font-size: 10px; font-weight: 700; }
+    }
     Text {
+        y: 46px;
         text: root.text;
         color: root.current ? Theme.text : Theme.muted;
-        font-size: 13px;
+        font-size: 11px;
         font-weight: root.current ? 600 : 400;
-        horizontal-alignment: center;
-        vertical-alignment: center;
     }
-    if scope.has-focus: Rectangle { x: 4px; y: 6px; width: parent.width - 8px; height: parent.height - 10px; border-width: 2px; border-color: Theme.text; border-radius: 6px; }
-    touch := TouchArea { mouse-cursor: pointer; clicked => { App.page = root.index; } }
-    scope := FocusScope {
-        focus-on-click: false;
-        key-pressed(e) => {
-            if (e.text == " " || e.text == Key.Return) { App.page = root.index; return accept; }
-            reject
+}
+
+// The connection at a glance, on the pages without the big button.
+component StatusBar inherits Rectangle {
+    height: 56px;
+    background: Theme.sunken;
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle { width: 10px; height: 10px; border-radius: 5px; background: Status.tint; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text { text: Status.headline; color: Status.tint; font-size: 13px; font-weight: 600; overflow: elide; }
+            Text { text: Status.details; color: Theme.muted; font-size: 12px; overflow: elide; }
+        }
+        if App.phase == Phase.on: Text {
+            text: "↓ " + App.tunnel-down + "   ↑ " + App.tunnel-up;
+            color: Theme.muted;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Press {
+                width: 36px;
+                height: 36px;
+                border-radius: 10px;
+                label: Status.action;
+                enabled: Status.can-toggle;
+                opacity: self.enabled ? 1 : 0.5;
+                background: Status.turned-on ? (self.hover ? Theme.raised-hover : Theme.raised)
+                    : (self.hover ? Theme.accent-hover : Theme.accent);
+                animate background { duration: 120ms; }
+                clicked => { App.toggle-connection(); }
+                Icon { source: @image-url("icons/power.svg"); tint: Status.turned-on ? Theme.text : Theme.on-accent; }
+            }
+        }
+    }
+}
+
+component DemoRow inherits Press {
+    in property <string> text;
+    in property <bool> current;
+    label: root.text;
+    height: 32px;
+    border-radius: 8px;
+    background: root.current ? Theme.accent : (root.hover ? Theme.raised-hover : transparent);
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        text: root.text;
+        color: root.current ? Theme.on-accent : Theme.text;
+        font-size: 13px;
+        overflow: elide;
+    }
+}
+
+// Made-up situations to look at. Exists only in the demo.
+component DemoMenu inherits Rectangle {
+    TouchArea { clicked => { App.demo-open = false; } }
+    Rectangle {
+        x: 92px;
+        y: parent.height - self.height - 12px;
+        width: 270px;
+        height: list.preferred-height;
+        border-radius: 12px;
+        background: Theme.rail;
+        border-width: 1px;
+        border-color: Theme.line;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: #00000070;
+        TouchArea { }
+        list := VerticalLayout {
+            padding: 8px;
+            spacing: 2px;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 2px;
+                SectionTitle { text: "Демо: выберите ситуацию"; }
+                Note { text: "Данные вымышленные, сеть не меняется."; }
+            }
+            for scene[i] in App.demo-scenes: DemoRow {
+                text: scene;
+                current: i == App.demo-current;
+                clicked => { App.demo-open = false; App.demo-scene(i); }
+            }
+            Rectangle { height: 9px; Rectangle { height: 1px; background: Theme.line; } }
+            DemoRow {
+                text: "Показать предложение для игры";
+                clicked => { App.demo-open = false; App.demo-offer(); }
+            }
         }
     }
 }
@@ -42,77 +163,116 @@ component Tab inherits Rectangle {
 component Dialog inherits Rectangle {
     in property <string> title;
     in property <string> body;
-    background: #000000a0;
+    background: #000000b0;
     // Keeps clicks away from the page underneath.
     TouchArea { }
     VerticalLayout {
         alignment: center;
         padding: 20px;
-        Card {
-            VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-                Text { text: root.title; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: min(420px, root.width - 40px);
+                background: Theme.bg;
+                border-radius: 14px;
+                drop-shadow-blur: 32px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: #00000080;
+                VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                Text { text: root.title; color: Theme.text; font-size: 18px; font-weight: 600; wrap: word-wrap; }
                 Note { text: root.body; font-size: 13px; }
                 @children
+                }
             }
         }
     }
 }
 
 export component MainWindow inherits Window {
-    public function toggle-theme() { Palette.color-scheme = Theme.dark ? ColorScheme.light : ColorScheme.dark; }
+    public function apply-theme(mode: ThemeMode) {
+        Palette.color-scheme = mode == ThemeMode.light ? ColorScheme.light
+            : mode == ThemeMode.dark ? ColorScheme.dark : ColorScheme.unknown;
+    }
     title: "VPN";
     icon: @image-url("icon.svg");
     background: Theme.bg;
-    preferred-width: 400px;
+    preferred-width: 760px;
     preferred-height: 640px;
-    min-width: 360px;
+    min-width: 520px;
     min-height: 540px;
     default-font-family: "Segoe UI";
+    property <bool> dark: Theme.dark;
+    changed dark => { App.theme-changed(); }
 
     VerticalLayout {
-        if App.demo: Rectangle {
-            background: Theme.surface-hover;
-            HorizontalLayout {
-                padding: 6px;
-                spacing: 6px;
-                ComboBox { horizontal-stretch: 1; model: App.demo-scenes; selected => { App.demo-scene(self.current-index); } }
-                Btn { text: "Окно"; clicked => { App.demo-offer(); } }
-                Btn { text: "Тема"; clicked => { App.demo-theme(); } }
-            }
-        }
-        Rectangle {
-            vertical-stretch: 1;
-            clip: true;
-            if App.page == 0: HomePage { width: 100%; height: 100%; }
-            if App.page == 1: GamesPage { width: 100%; height: 100%; }
-            if App.page == 2: SettingsPage { width: 100%; height: 100%; }
-
-            if App.toast != "": Rectangle {
-                x: 16px;
-                y: parent.height - self.height - 12px;
-                width: parent.width - 32px;
-                height: toast-layout.preferred-height;
-                background: Theme.text;
-                border-radius: 8px;
-                accessible-role: text;
-                accessible-label: App.toast;
-                toast-layout := HorizontalLayout {
-                    padding: 12px;
-                    Text { text: App.toast; color: Theme.bg; font-size: 13px; wrap: word-wrap; }
-                }
-                TouchArea { clicked => { App.toast = ""; } }
-            }
-        }
-        Rectangle { height: 1px; background: Theme.line; }
         HorizontalLayout {
-            Tab { text: "Главная"; index: 0; }
-            Tab { text: "Игры"; index: 1; }
-            Tab { text: "Настройки"; index: 2; }
+            vertical-stretch: 1;
+            Rectangle {
+                width: 84px;
+                background: Theme.rail;
+                VerticalLayout {
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    spacing: 8px;
+                    RailTab { text: "Главная"; index: 0; icon: @image-url("icons/shield.svg"); }
+                    RailTab { text: "Игры"; index: 1; icon: @image-url("icons/gamepad.svg"); badge: App.pending-count; }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        if App.demo: IconBtn {
+                            label: "Демо: выбрать ситуацию";
+                            icon: @image-url("icons/flask.svg");
+                            clicked => { App.demo-open = !App.demo-open; }
+                        }
+                        // Shows what a press leads to, not what is on now.
+                        IconBtn {
+                            label: Theme.dark ? "Включить светлую тему" : "Включить тёмную тему";
+                            icon: Theme.dark ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg");
+                            clicked => { App.set-theme(Theme.dark ? ThemeMode.light : ThemeMode.dark); }
+                        }
+                    }
+                    RailTab { text: "Настройки"; index: 2; icon: @image-url("icons/sliders.svg"); }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                content := Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    if App.page == 0: HomePage { width: 100%; height: 100%; }
+                    if App.page == 1: GamesPage { width: 100%; height: 100%; }
+                    if App.page == 2: SettingsPage { width: 100%; height: 100%; }
+
+                    if App.toast != "": Rectangle {
+                        x: 20px;
+                        y: parent.height - self.height - 16px;
+                        width: parent.width - 40px;
+                        height: toast-layout.preferred-height;
+                        background: Theme.text;
+                        border-radius: 10px;
+                        drop-shadow-blur: 20px;
+                        drop-shadow-offset-y: 4px;
+                        drop-shadow-color: #00000060;
+                        accessible-role: text;
+                        accessible-label: App.toast;
+                        toast-layout := HorizontalLayout {
+                            padding: 14px;
+                            Text { text: App.toast; color: Theme.bg; font-size: 13px; wrap: word-wrap; }
+                        }
+                        TouchArea { clicked => { App.toast = ""; } }
+                    }
+                }
+                if App.page != 0: StatusBar { }
+            }
         }
     }
 
+    if App.demo && App.demo-open: DemoMenu { }
     if App.ask-disconnect: Dialog {
         title: "Игра подключена напрямую";
         body: "Если отключить VPN сейчас, соединение игры, скорее всего, оборвётся.";

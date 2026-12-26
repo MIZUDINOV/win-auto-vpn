@@ -1,43 +1,53 @@
-import { ScrollView, LineEdit } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App, GameItem } from "model.slint";
-import { Btn, Card, Label, Note, SectionTitle, Toggle } from "widgets.slint";
+import { Avatar, Btn, Card, IconBtn, Label, Note, PageHeader, PageTitle, Press, SearchField, SectionTitle, Toggle } from "widgets.slint";
 
-component GameRow inherits Card {
+component GameRow inherits Press {
     in property <GameItem> game;
+
+    label: "Подробнее: " + game.name;
+    border-radius: 12px;
+    background: self.hover ? Theme.surface-hover : Theme.surface;
+    animate background { duration: 120ms; }
+    clicked => { App.open(game.id); }
 
     HorizontalLayout {
         padding: 12px;
-        spacing: 10px;
+        padding-right: 16px;
+        spacing: 12px;
 
-        Rectangle {
-            horizontal-stretch: 1;
-            accessible-role: button;
-            accessible-label: "Подробнее: " + game.name;
-            accessible-action-default => { App.open(game.id); }
-
-            VerticalLayout {
-                spacing: 2px;
-
-                Label {
-                    text: game.name;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                Avatar { icon: game.icon; letter: game.letter; tone: game.tone; opacity: game.enabled ? 1 : 0.55; }
+                // Running programs get a dot, like people who are online.
+                if game.running: Rectangle {
+                    x: 29px;
+                    y: 29px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    border-width: 3px;
+                    border-color: root.background;
+                    background: game.direct ? Theme.direct : Theme.muted;
                 }
-
-                Note {
-                    text: game.status;
-                    color: game.pending || game.direct ? Theme.direct : Theme.muted;
-                }
-            }
-
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { App.open(game.id); }
             }
         }
-
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: game.name; }
+            Note {
+                text: game.status;
+                color: game.pending || game.direct ? Theme.direct : Theme.muted;
+            }
+        }
         if game.pending: VerticalLayout {
             alignment: center;
-
             Btn {
                 text: "Перезапустить";
                 clicked => { App.ask-restart-name = game.name; App.ask-restart-id = game.id; }
@@ -45,7 +55,6 @@ component GameRow inherits Card {
         }
         VerticalLayout {
             alignment: center;
-
             Toggle {
                 label: "Пускать напрямую: " + game.name;
                 checked: game.enabled;
@@ -56,18 +65,14 @@ component GameRow inherits Card {
 }
 
 component GameList inherits VerticalLayout {
-    spacing: 10px;
-
-    HorizontalLayout {
-        spacing: 8px;
-
-        LineEdit {
+    PageHeader {
+        PageTitle { text: "Игры"; }
+        SearchField {
             horizontal-stretch: 1;
-            placeholder-text: "Найти игру";
+            placeholder: "Найти игру";
             text <=> App.search;
             edited => { App.search-changed(); }
         }
-
         Btn {
             text: "Добавить exe";
             primary: true;
@@ -81,7 +86,8 @@ component GameList inherits VerticalLayout {
         VerticalLayout {
             alignment: start;
             spacing: 8px;
-            padding-right: 12px;
+            padding: 20px;
+            SectionTitle { text: "Исключения"; }
             if App.games.length == 0: Card {
                 VerticalLayout {
                     padding: 16px;
@@ -120,10 +126,17 @@ component GameList inherits VerticalLayout {
             for f in App.found: Card {
                 HorizontalLayout {
                     padding: 12px;
-                    spacing: 10px;
+                    padding-right: 16px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Avatar { icon: f.icon; letter: f.letter; tone: f.tone; }
+                    }
 
                     VerticalLayout {
                         horizontal-stretch: 1;
+                        alignment: center;
                         spacing: 2px;
 
                         Label {
@@ -150,29 +163,16 @@ component GameList inherits VerticalLayout {
 }
 
 component GameDetails inherits VerticalLayout {
-    spacing: 10px;
-
-    HorizontalLayout {
-        spacing: 10px;
-
-        Btn {
-            text: "Назад";
+    PageHeader {
+        IconBtn {
+            label: "Назад";
+            icon: @image-url("icons/back.svg");
             clicked => { App.open-id = ""; }
         }
-
-        Text {
-            text: App.open-game.name;
-            color: Theme.text;
-            font-size: 17px;
-            font-weight: 600;
-            horizontal-stretch: 1;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-
+        Avatar { size: 34px; icon: App.open-game.icon; letter: App.open-game.letter; tone: App.open-game.tone; }
+        PageTitle { text: App.open-game.name; horizontal-stretch: 1; }
         VerticalLayout {
             alignment: center;
-
             Toggle {
                 label: "Пускать напрямую: " + App.open-game.name;
                 checked: App.open-game.enabled;
@@ -186,17 +186,21 @@ component GameDetails inherits VerticalLayout {
 
         VerticalLayout {
             alignment: start;
-            spacing: 8px;
-            padding-right: 12px;
+            spacing: 10px;
+            padding: 20px;
 
             Note {
                 text: App.open-game.status;
                 color: App.open-game.pending || App.open-game.direct ? Theme.direct : Theme.muted;
             }
 
-            if App.open-game.pending: Btn {
-                text: "Перезапустить игру";
-                clicked => { App.ask-restart-name = App.open-game.name; App.ask-restart-id = App.open-game.id; }
+            if App.open-game.pending: HorizontalLayout {
+                alignment: start;
+                Btn {
+                    text: "Перезапустить игру";
+                    primary: true;
+                    clicked => { App.ask-restart-name = App.open-game.name; App.ask-restart-id = App.open-game.id; }
+                }
             }
 
             if App.candidates.length > 0: SectionTitle {
@@ -264,17 +268,20 @@ component GameDetails inherits VerticalLayout {
                 }
             }
 
-            Btn {
-                text: "Убрать из исключений";
-                danger: true;
-                clicked => { App.remove-game(App.open-id); }
+            HorizontalLayout {
+                alignment: start;
+                padding-top: 6px;
+                Btn {
+                    text: "Убрать из исключений";
+                    danger: true;
+                    clicked => { App.remove-game(App.open-id); }
+                }
             }
         }
     }
 }
 
 export component GamesPage inherits VerticalLayout {
-    padding: 16px;
     if App.open-id == "": GameList { }
     if App.open-id != "": GameDetails { }
 }

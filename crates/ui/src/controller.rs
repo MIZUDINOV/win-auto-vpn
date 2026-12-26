@@ -5,17 +5,28 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use slint::{ComponentHandle, ModelRc, PhysicalPosition, SharedString, Timer, TimerMode, VecModel};
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::platform::windows::{Color as WinColor, WindowExtWindows};
+use slint::winit_030::winit::window::Theme as WinTheme;
+use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::{
+    ComponentHandle, Model, ModelRc, PhysicalPosition, SharedString, Timer, TimerMode, VecModel,
+};
 use vpn_core::games::Store;
 use vpn_core::{ExeRule, Matcher, Role, wgconf};
 use vpn_ipc::*;
 
 use crate::backend::{Backend, BackendEvent};
+use crate::icons::{self, Icons};
 use crate::tray::{Tint, Tray, TrayAction};
-use crate::{App, FoundItem, GameItem, MainWindow, MemberItem, OfferWindow, Phase, win};
+use crate::{
+    App, FoundItem, GameItem, MainWindow, MemberItem, OfferWindow, Phase, ThemeMode, prefs, win,
+};
 
 /// Gap between the popup and the screen edge, in logical pixels.
 const OFFER_MARGIN: f32 = 16.0;
+/// Icons shown on the first page.
+const HOME_GAMES: usize = 4;
 
 /// How the last attempt to start the service went.
 #[derive(Default)]
@@ -50,6 +61,7 @@ pub struct Controller {
     /// `None` while the service is unreachable.
     state: RefCell<Option<AppState>>,
     launch: RefCell<Launch>,
+    icons: Icons,
     /// The button was pressed while the service was not running.
     connect_after_start: Cell<bool>,
     offers: RefCell<VecDeque<Offer>>,
@@ -81,6 +93,13 @@ impl Controller {
             tray: RefCell::new(tray),
             state: RefCell::new(None),
             launch: RefCell::default(),
+            icons: Icons::new(|found| {
+                post(move |c| {
+                    c.icons.add(found);
+                    c.render();
+                    c.render_offer();
+                });
+            }),
             connect_after_start: Cell::default(),
             offers: RefCell::default(),
             showing: RefCell::default(),
@@ -89,7 +108,15 @@ impl Controller {
         });
         CURRENT.with(|slot| *slot.borrow_mut() = Some(c.clone()));
         c.bind();
+        // The demo always starts with the theme of Windows and saves nothing.
+        if !c.app().get_demo()
+            && let Some(dir) = prefs::dir()
+        {
+            c.apply_theme(prefs::load_theme(&dir));
+        }
         c.render();
+        // The native window appears only once the event loop runs.
+        Timer::single_shot(Duration::ZERO, || post(|c| c.paint_title_bar()));
         let weak = Rc::downgrade(&c);
         c.tick
             .start(TimerMode::Repeated, Duration::from_secs(1), move || {
@@ -178,6 +205,46 @@ impl Controller {
     fn open_window(&self) {
         let _ = self.window.show();
         self.window.window().set_minimized(false);
+        self.paint_title_bar();
+    }
+
+    fn apply_theme(&self, theme: ThemeMode) {
+        self.app().set_theme(theme);
+        let system = self.window.window().with_winit_window(|w| {
+            w.set_theme(window_theme(theme));
+            w.theme()
+        });
+        if theme == ThemeMode::System
+            && let Some(Some(system)) = system
+        {
+            self.set_system_theme(system);
+        }
+        // Until the user chooses, the interface follows Windows by itself.
+        if theme != ThemeMode::System || system.is_some() {
+            self.window.invoke_apply_theme(theme);
+        }
+    }
+
+    fn set_system_theme(&self, theme: WinTheme) {
+        self.window
+            .global::<crate::Theme>()
+            .set_system_dark(theme == WinTheme::Dark);
+    }
+
+    /// Continues the colour of the side bar. Windows 10 ignores this.
+    fn paint_title_bar(&self) {
+        let theme = self.window.global::<crate::Theme>();
+        let color = |c: slint::Color| Some(WinColor::from_rgb(c.red(), c.green(), c.blue()));
+        let (back, text) = (color(theme.get_rail()), color(theme.get_text()));
+        let theme = window_theme(self.app().get_theme());
+        self.window.window().with_winit_window(|w| {
+            // The buttons of the title bar take their colour from it.
+            w.set_theme(theme);
+            w.set_title_background_color(back);
+            if let Some(text) = text {
+                w.set_title_text_color(text);
+            }
+        });
     }
 
     fn app(&self) -> App<'_> {
@@ -255,11 +322,30 @@ impl Controller {
             }
         });
         on!(app, on_search_changed, |c| c.render());
-        on!(app, on_demo_scene, |c, i| c
-            .backend
-            .scene(usize::try_from(i).unwrap_or(0)));
+        on!(app, on_demo_scene, |c, i| {
+            c.app().set_demo_current(i);
+            c.backend.scene(usize::try_from(i).unwrap_or(0))
+        });
         on!(app, on_demo_offer, |c| c.backend.demo_offer());
-        on!(app, on_demo_theme, |c| c.window.invoke_toggle_theme());
+        on!(app, on_theme_changed, |c| c.paint_title_bar());
+        on!(app, on_set_theme, |c, theme| {
+            c.apply_theme(theme);
+            if !c.app().get_demo() {
+                let saved = prefs::dir().map(|dir| prefs::save_theme(&dir, theme));
+                if !matches!(saved, Some(Ok(()))) {
+                    c.toast("Не удалось запомнить тему");
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.window.window().on_winit_window_event(move |_, event| {
+            if let WindowEvent::ThemeChanged(theme) = event
+                && let Some(c) = weak.upgrade()
+            {
+                c.set_system_theme(*theme);
+            }
+            EventResult::Propagate
+        });
     }
 
     fn send(&self, msg: ClientMsg) {
@@ -371,6 +457,10 @@ impl Controller {
         let w = OfferWindow::new()?;
         w.invoke_set_dark(self.window.global::<crate::Theme>().get_dark());
         w.set_game(offer.name.as_str().into());
+        let (letter, tone) = icons::placeholder(&offer.name);
+        w.set_letter(letter);
+        w.set_tone(tone);
+        w.set_game_icon(self.offer_icon(offer));
 
         let reply = |answer, close| {
             let weak = Rc::downgrade(self);
@@ -396,6 +486,17 @@ impl Controller {
             }
         });
         Ok(w)
+    }
+
+    fn offer_icon(&self, offer: &Offer) -> slint::Image {
+        let path = vpn_core::paths::normalize(&offer.path);
+        self.icons.get(&path, &offer.name)
+    }
+
+    fn render_offer(&self) {
+        if let (Some(w), Some(o)) = (&*self.offer_window.borrow(), &*self.showing.borrow()) {
+            w.set_game_icon(self.offer_icon(o));
+        }
     }
 
     fn hide_offer(&self) {
@@ -483,15 +584,23 @@ impl Controller {
 
         let query = app.get_search().trim().to_lowercase();
         let hit = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
-        app.set_games(model(
+        let item = |g: &GroupView| game_item(g, &self.icons);
+        app.set_games(updated(
+            app.get_games(),
+            s.groups.iter().filter(|g| hit(&g.group.name)).map(item),
+        ));
+        app.set_home_games(updated(
+            app.get_home_games(),
             s.groups
                 .iter()
-                .filter(|g| hit(&g.group.name))
-                .map(game_item),
+                .filter(|g| g.group.enabled)
+                .take(HOME_GAMES)
+                .map(item),
         ));
         app.set_game_count(count(s.groups.iter().filter(|g| g.group.enabled).count()));
         app.set_pending_count(count(s.groups.iter().filter(|g| g.pending_restart).count()));
-        app.set_found(model(s.library.iter().filter(|g| hit(&g.name)).map(|g| {
+        let found = s.library.iter().filter(|g| hit(&g.name)).map(|g| {
+            let (letter, tone) = icons::placeholder(&g.name);
             FoundItem {
                 name: g.name.as_str().into(),
                 store: match g.store {
@@ -500,14 +609,18 @@ impl Controller {
                 }
                 .into(),
                 dir: g.dir.as_str().into(),
+                icon: self.icons.get(&vpn_core::paths::normalize(&g.dir), &g.name),
+                letter,
+                tone,
             }
-        })));
+        });
+        app.set_found(updated(app.get_found(), found));
         app.set_ignored(model(s.ignored.iter().map(SharedString::from)));
 
         let open = app.get_open_id();
         match s.groups.iter().find(|g| open == g.group.id.as_str()) {
             Some(g) => {
-                app.set_open_game(game_item(g));
+                app.set_open_game(item(g));
                 app.set_members(model(g.group.rules.iter().map(member_item)));
                 app.set_candidates(model(g.candidates.iter().map(SharedString::from)));
             }
@@ -557,6 +670,15 @@ impl Controller {
             };
             tray.update(tint, status, toggle);
         }
+    }
+}
+
+/// `None` follows Windows.
+fn window_theme(theme: ThemeMode) -> Option<WinTheme> {
+    match theme {
+        ThemeMode::System => None,
+        ThemeMode::Light => Some(WinTheme::Light),
+        ThemeMode::Dark => Some(WinTheme::Dark),
     }
 }
 
@@ -615,7 +737,7 @@ fn phase(state: Option<&AppState>, launch: &Launch) -> Phase {
     }
 }
 
-fn game_item(g: &GroupView) -> GameItem {
+fn game_item(g: &GroupView, icons: &Icons) -> GameItem {
     let status = if g.pending_restart && g.group.enabled {
         "Пойдёт напрямую после перезапуска"
     } else if g.pending_restart {
@@ -629,6 +751,7 @@ fn game_item(g: &GroupView) -> GameItem {
     } else {
         "Не запущена"
     };
+    let (letter, tone) = icons::placeholder(&g.group.name);
     GameItem {
         id: g.group.id.as_str().into(),
         name: g.group.name.as_str().into(),
@@ -637,6 +760,9 @@ fn game_item(g: &GroupView) -> GameItem {
         pending: g.pending_restart,
         direct: g.direct,
         running: !g.pids.is_empty(),
+        icon: icons.get(icons::source(&g.group), &g.group.name),
+        letter,
+        tone,
     }
 }
 
@@ -662,6 +788,26 @@ fn member_item(r: &ExeRule) -> MemberItem {
 
 fn model<T: Clone + 'static>(items: impl Iterator<Item = T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items.collect::<Vec<_>>()))
+}
+
+/// Changes the rows of `current` in place where possible: rebuilt rows would
+/// lose their animations and the keyboard focus.
+fn updated<T: Clone + PartialEq + 'static>(
+    current: ModelRc<T>,
+    items: impl Iterator<Item = T>,
+) -> ModelRc<T> {
+    let items: Vec<T> = items.collect();
+    match current.as_any().downcast_ref::<VecModel<T>>() {
+        Some(rows) if rows.row_count() == items.len() => {
+            for (i, item) in items.into_iter().enumerate() {
+                if rows.row_data(i).as_ref() != Some(&item) {
+                    rows.set_row_data(i, item);
+                }
+            }
+            current
+        }
+        _ => ModelRc::new(VecModel::from(items)),
+    }
 }
 
 fn count(n: usize) -> i32 {

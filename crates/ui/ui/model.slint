@@ -1,4 +1,8 @@
+import { Theme } from "theme.slint";
+
 export enum Phase { off, connecting, on, reconnecting, disconnecting, waiting, error, no-service, starting, no-profile, no-tunnel }
+
+export enum ThemeMode { system, light, dark }
 
 export struct GameItem {
     id: string,
@@ -8,6 +12,10 @@ export struct GameItem {
     pending: bool,
     direct: bool,
     running: bool,
+    // Empty until the icon is read, or if the program has none.
+    icon: image,
+    letter: string,
+    tone: color,
 }
 
 export struct MemberItem {
@@ -16,7 +24,14 @@ export struct MemberItem {
     // The user added it to the group and may take it back.
     removable: bool,
 }
-export struct FoundItem { name: string, store: string, dir: string }
+export struct FoundItem {
+    name: string,
+    store: string,
+    dir: string,
+    icon: image,
+    letter: string,
+    tone: color,
+}
 
 export global App {
     in property <Phase> phase: no-service;
@@ -33,6 +48,8 @@ export global App {
     in property <string> direct-up: "0 Б/с";
 
     in property <[GameItem]> games;
+    // The first few enabled games, whatever the search says.
+    in property <[GameItem]> home-games;
     in property <int> game-count;
     in property <int> pending-count;
     in property <[FoundItem]> found;
@@ -59,6 +76,8 @@ export global App {
 
     in property <bool> demo;
     in property <[string]> demo-scenes;
+    in property <int> demo-current;
+    in-out property <bool> demo-open;
 
     callback toggle-connection();
     callback disconnect(/* after-games */ bool);
@@ -79,5 +98,38 @@ export global App {
     callback open-logs();
     callback demo-scene(int);
     callback demo-offer();
-    callback demo-theme();
+
+    in property <ThemeMode> theme;
+    callback set-theme(ThemeMode);
+    callback theme-changed();
+}
+
+// How the current phase looks and reads, for every place that shows it.
+export global Status {
+    out property <bool> busy: App.phase == Phase.connecting || App.phase == Phase.reconnecting || App.phase == Phase.disconnecting || App.phase == Phase.starting;
+    out property <bool> can-toggle: App.phase != Phase.starting && App.phase != Phase.disconnecting;
+    out property <bool> turned-on: App.phase == Phase.on || App.phase == Phase.no-tunnel || App.phase == Phase.connecting || App.phase == Phase.reconnecting;
+    out property <string> action: turned-on || App.phase == Phase.disconnecting ? "Отключить VPN" : "Подключить VPN";
+    out property <color> tint: App.phase == Phase.on ? Theme.tunnel
+        : App.phase == Phase.waiting || App.phase == Phase.no-tunnel ? Theme.direct
+        : App.phase == Phase.error ? Theme.danger : Theme.muted;
+    out property <string> headline: App.phase == Phase.on ? "Защищено"
+        : App.phase == Phase.connecting ? "Подключение…"
+        : App.phase == Phase.reconnecting ? "Восстанавливаем связь…"
+        : App.phase == Phase.disconnecting ? "Отключение…"
+        : App.phase == Phase.waiting ? "VPN выключен"
+        : App.phase == Phase.error ? "Не удалось подключиться"
+        : App.phase == Phase.no-service ? "Служба не запущена"
+        : App.phase == Phase.starting ? "Запуск…"
+        : App.phase == Phase.no-tunnel ? "Включён без туннеля"
+        : App.phase == Phase.no-profile ? "VPN выключен" : "Не подключено";
+    out property <string> details: App.phase == Phase.on ? App.profile-name + " · " + App.uptime
+        : App.phase == Phase.reconnecting ? "Исключения идут напрямую, остальное заблокировано"
+        : App.phase == Phase.waiting ? "Прямые соединения игр сохранятся до выхода из них"
+        : App.phase == Phase.error ? App.error-text
+        : App.phase == Phase.no-service ? (App.service-note != "" ? App.service-note : "Нажмите кнопку, чтобы запустить")
+        : App.phase == Phase.starting ? "Если Windows спросит разрешение, подтвердите его"
+        : App.phase == Phase.no-tunnel ? "Нет профиля: трафик идёт напрямую, защиты нет"
+        : App.phase == Phase.no-profile ? "Профиля нет: включить можно, но туннеля не будет"
+        : App.phase == Phase.off ? "Трафик идёт напрямую, минуя VPN" : App.profile-name;
 }

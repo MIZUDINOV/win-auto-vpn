@@ -1,10 +1,13 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Btn, Note } from "widgets.slint";
+import { Avatar, Btn, Note } from "widgets.slint";
 
 export component OfferWindow inherits Window {
     public function set-dark(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     in property <string> game;
+    in property <image> game-icon;
+    in property <string> letter;
+    in property <color> tone;
     in-out property <bool> confirm;
     callback exclude();
     callback restart();
@@ -14,21 +17,30 @@ export component OfferWindow inherits Window {
     title: "VPN: предложение для игры";
     no-frame: true;
     always-on-top: true;
-    background: Theme.surface;
-    width: 360px;
+    background: Theme.bg;
+    width: 380px;
     height: layout.preferred-height;
     default-font-family: "Segoe UI";
 
     Rectangle { border-width: 1px; border-color: Theme.line; }
     layout := VerticalLayout {
-        padding: 16px;
-        spacing: 10px;
-        Text {
-            text: root.confirm ? "Закрыть игру сейчас?" : "Пускать «" + root.game + "» мимо VPN?";
-            color: Theme.text;
-            font-size: 15px;
-            font-weight: 600;
-            wrap: word-wrap;
+        padding: 18px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Avatar { size: 44px; icon: root.game-icon; letter: root.letter; tone: root.tone; }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.confirm ? "Закрыть игру сейчас?" : "Пускать «" + root.game + "» мимо VPN?";
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 600;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
         }
         Note {
             text: root.confirm

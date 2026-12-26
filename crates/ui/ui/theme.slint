@@ -1,17 +1,30 @@
 import { Palette } from "std-widgets.slint";
 
 export global Theme {
-    in-out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // Theme of Windows; matters once the user has gone back to it.
+    in property <bool> system-dark;
+    out property <bool> dark: Palette.color-scheme == ColorScheme.unknown ? system-dark : Palette.color-scheme == ColorScheme.dark;
 
-    out property <color> bg: dark ? #14181d : #f3f5f6;
-    out property <color> surface: dark ? #1d2329 : #ffffff;
-    out property <color> surface-hover: dark ? #262d35 : #eaeef0;
-    out property <color> line: dark ? #2e363f : #dbe1e4;
-    out property <color> text: dark ? #eef2f4 : #161c21;
-    out property <color> muted: dark ? #9aa6b0 : #5a6772;
+    // Planes from the deepest to the nearest one.
+    out property <color> rail: dark ? #1e1f22 : #e3e5e8;
+    out property <color> sunken: dark ? #232428 : #ebedef;
+    out property <color> bg: dark ? #313338 : #ffffff;
+    out property <color> surface: dark ? #2b2d31 : #f2f3f5;
+    out property <color> surface-hover: dark ? #383a40 : #e6e8eb;
+    out property <color> raised: dark ? #4e5058 : #d9dce0;
+    out property <color> raised-hover: dark ? #5d6069 : #cbcfd5;
+    out property <color> line: dark ? #3f4147 : #dcdee2;
+    out property <color> text: dark ? #f2f3f5 : #1e1f22;
+    out property <color> muted: dark ? #b5bac1 : #4e5058;
+
+    // Controls. Never used for traffic.
+    out property <color> accent: dark ? #5865f2 : #4752c4;
+    out property <color> accent-hover: dark ? #4752c4 : #3c45a5;
+    out property <color> on-accent: #ffffff;
     // Tunnel traffic is always teal and direct traffic is always amber.
     out property <color> tunnel: dark ? #3cc4a8 : #0b7f6b;
-    out property <color> direct: dark ? #f0b04e : #9a5b00;
+    out property <color> direct: dark ? #f0b04e : #8f5400;
     out property <color> danger: dark ? #ff8a80 : #b3261e;
-    out property <color> on-accent: dark ? #0d1512 : #ffffff;
+    // Text and icons on top of the three colours above.
+    out property <color> on-tint: dark ? #0d1512 : #ffffff;
 }

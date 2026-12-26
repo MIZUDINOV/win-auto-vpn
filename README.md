@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 cargo run -p vpn-ui -- --demo
 ```
 
-Ситуации переключаются вверху окна. Сразу открыть нужную: `--demo --scene=4` (от 0 до 6).
+Ситуации переключаются в меню под иконкой колбы слева внизу. Сразу открыть нужную: `--demo --scene=4` (от 0 до 6).
 
 ## Запуск
 

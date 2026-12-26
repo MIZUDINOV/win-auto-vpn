@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 export component Label inherits Text {
     color: Theme.text;
     font-size: 14px;
+    font-weight: 500;
     vertical-alignment: center;
     overflow: elide;
 }
@@ -13,48 +14,43 @@ export component Note inherits Text {
     wrap: word-wrap;
 }
 
-export component Card inherits Rectangle {
-    background: Theme.surface;
-    border-radius: 10px;
-    border-width: 1px;
-    border-color: Theme.line;
+export component SectionTitle inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    font-weight: 600;
 }
 
-export component Btn inherits Rectangle {
-    in property <string> text;
-    in property <bool> primary;
-    in property <bool> danger;
+export component Icon inherits Image {
+    in property <color> tint: Theme.text;
+    width: 20px;
+    height: 20px;
+    colorize: tint;
+}
+
+export component Card inherits Rectangle {
+    background: Theme.surface;
+    border-radius: 12px;
+}
+
+// Anything that can be pressed with the mouse, the keyboard or a screen reader.
+export component Press inherits Rectangle {
+    in property <string> label;
     in property <bool> enabled: true;
+    out property <bool> hover: touch.has-hover;
+    out property <bool> pressed: touch.pressed;
     callback clicked();
 
-    min-height: 34px;
-    min-width: label.preferred-width + 24px;
-    border-radius: 8px;
-    border-width: scope.has-focus ? 2px : (primary ? 0px : 1px);
-    border-color: scope.has-focus ? Theme.text : Theme.line;
-    background: primary ? (touch.has-hover ? Theme.tunnel.darker(8%) : Theme.tunnel)
-        : (touch.has-hover ? Theme.surface-hover : Theme.surface);
-    opacity: enabled ? 1 : 0.45;
-
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.label;
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
 
-    label := Text {
-        text: root.text;
-        color: primary ? Theme.on-accent : (danger ? Theme.danger : Theme.text);
-        font-size: 13px;
-        font-weight: primary ? 600 : 500;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
-    }
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    @children
     scope := FocusScope {
         enabled: root.enabled;
         focus-on-click: false;
@@ -63,6 +59,46 @@ export component Btn inherits Rectangle {
             reject
         }
     }
+    if scope.has-focus: Rectangle {
+        border-width: 2px;
+        border-color: Theme.text;
+        border-radius: root.border-radius;
+    }
+}
+
+export component Btn inherits Press {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> danger;
+
+    label: root.text;
+    min-height: 34px;
+    min-width: caption.preferred-width + 28px;
+    border-radius: 8px;
+    background: primary ? (self.hover ? Theme.accent-hover : Theme.accent)
+        : (self.hover ? Theme.raised-hover : Theme.raised);
+    opacity: !self.enabled ? 0.45 : self.pressed ? 0.85 : 1;
+    animate background { duration: 120ms; }
+
+    caption := Text {
+        text: root.text;
+        color: primary ? Theme.on-accent : (danger ? Theme.danger : Theme.text);
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component IconBtn inherits Press {
+    in property <image> icon;
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: self.hover ? Theme.surface-hover : transparent;
+    animate background { duration: 120ms; }
+    Icon { source: root.icon; tint: Theme.muted; }
 }
 
 export component Toggle inherits Rectangle {
@@ -71,13 +107,13 @@ export component Toggle inherits Rectangle {
     // The owner decides whether the new value is accepted.
     callback toggled(bool);
 
-    width: 40px;
+    width: 42px;
     height: 24px;
     border-radius: 12px;
     border-width: scope.has-focus ? 2px : 0px;
     border-color: Theme.text;
-    background: checked ? Theme.tunnel : Theme.line;
-    animate background { duration: 120ms; }
+    background: checked ? Theme.accent : Theme.raised;
+    animate background { duration: 150ms; }
 
     accessible-role: switch;
     accessible-label: root.label;
@@ -89,10 +125,10 @@ export component Toggle inherits Rectangle {
         width: 18px;
         height: 18px;
         border-radius: 9px;
-        x: root.checked ? 19px : 3px;
+        x: root.checked ? 21px : 3px;
         y: 3px;
-        background: root.checked ? Theme.on-accent : Theme.surface;
-        animate x { duration: 120ms; easing: ease-out; }
+        background: #ffffff;
+        animate x { duration: 150ms; easing: ease-out; }
     }
     TouchArea {
         mouse-cursor: pointer;
@@ -105,6 +141,137 @@ export component Toggle inherits Rectangle {
             reject
         }
     }
+}
+
+// One choice out of a few, all of them visible.
+export component Segments inherits Rectangle {
+    in property <string> label;
+    in property <[string]> options;
+    in property <int> current;
+    callback chosen(int);
+
+    height: 38px;
+    border-radius: 10px;
+    background: Theme.rail;
+    accessible-role: groupbox;
+    accessible-label: root.label;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for option[i] in root.options: Press {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            label: option;
+            accessible-role: radio-button;
+            accessible-checkable: true;
+            accessible-checked: i == root.current;
+            border-radius: 8px;
+            background: i == root.current ? Theme.accent : (self.hover ? Theme.surface-hover : transparent);
+            animate background { duration: 120ms; }
+            clicked => { root.chosen(i); }
+            Text {
+                text: option;
+                color: i == root.current ? Theme.on-accent : Theme.text;
+                font-size: 13px;
+                font-weight: i == root.current ? 600 : 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+// Icon of a program, or the first letter of its name while there is none.
+export component Avatar inherits Rectangle {
+    in property <image> icon;
+    in property <string> letter;
+    in property <color> tone;
+    in property <length> size: 40px;
+    property <bool> has-icon: icon.width > 0;
+
+    width: size;
+    height: size;
+    border-radius: size * 0.28;
+    background: has-icon ? transparent : tone;
+    if has-icon: Image {
+        width: 100%;
+        height: 100%;
+        source: root.icon;
+        image-fit: contain;
+    }
+    if !has-icon: Text {
+        text: root.letter;
+        color: #ffffff;
+        font-size: root.size * 0.45;
+        font-weight: 600;
+    }
+}
+
+export component SearchField inherits Rectangle {
+    in property <string> placeholder;
+    in-out property <string> text <=> input.text;
+    callback edited();
+
+    min-height: 34px;
+    min-width: 120px;
+    border-radius: 8px;
+    background: Theme.rail;
+    border-width: input.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Icon { width: 16px; height: 16px; source: @image-url("icons/search.svg"); tint: Theme.muted; }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            if input.text == "": Text {
+                x: 0;
+                text: root.placeholder;
+                color: Theme.muted;
+                font-size: 13px;
+            }
+            input := TextInput {
+                accessible-role: text-input;
+                accessible-label: root.placeholder;
+                color: Theme.text;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                font-size: 13px;
+                single-line: true;
+                vertical-alignment: center;
+                edited => { root.edited(); }
+            }
+        }
+    }
+}
+
+// Title bar of a page; actions go to its right side.
+export component PageHeader inherits Rectangle {
+    height: 56px;
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: 11px;
+        padding-bottom: 11px;
+        spacing: 10px;
+        @children
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rail; }
+}
+
+export component PageTitle inherits Text {
+    color: Theme.text;
+    font-size: 16px;
+    font-weight: 600;
+    vertical-alignment: center;
+    overflow: elide;
 }
 
 export component SettingRow inherits HorizontalLayout {
@@ -127,10 +294,4 @@ export component SettingRow inherits HorizontalLayout {
             toggled(v) => { root.toggled(v); }
         }
     }
-}
-
-export component SectionTitle inherits Text {
-    color: Theme.muted;
-    font-size: 12px;
-    font-weight: 600;
 }

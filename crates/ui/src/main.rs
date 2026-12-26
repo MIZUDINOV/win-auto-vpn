@@ -6,6 +6,8 @@ mod backend;
 mod client;
 mod controller;
 mod demo;
+mod icons;
+mod prefs;
 mod tray;
 mod win;
 

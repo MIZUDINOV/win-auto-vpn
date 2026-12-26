@@ -1,21 +1,28 @@
 import { ScrollView, AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { App } from "model.slint";
-import { Btn, Card, Label, Note, SectionTitle, SettingRow } from "widgets.slint";
+import { App, ThemeMode } from "model.slint";
+import { Btn, Card, Label, Note, PageHeader, PageTitle, SectionTitle, Segments, SettingRow } from "widgets.slint";
+
+// Every group after the first one stands a little apart.
+component Section inherits VerticalLayout {
+    in property <string> text;
+    padding-top: 12px;
+    SectionTitle { text: root.text; }
+}
 
 export component SettingsPage inherits VerticalLayout {
-    padding: 16px;
+    PageHeader { PageTitle { text: "Настройки"; horizontal-stretch: 1; } }
     ScrollView {
         vertical-stretch: 1;
         VerticalLayout {
             alignment: start;
             spacing: 8px;
-            padding-right: 12px;
+            padding: 20px;
 
             SectionTitle { text: "VPN-профиль"; }
             Card {
                 VerticalLayout {
-                    padding: 12px;
+                    padding: 16px;
                     spacing: 10px;
                     VerticalLayout {
                         spacing: 2px;
@@ -31,10 +38,10 @@ export component SettingsPage inherits VerticalLayout {
                 }
             }
 
-            SectionTitle { text: "Подключение"; }
+            Section { text: "Подключение"; }
             Card {
                 VerticalLayout {
-                    padding: 12px;
+                    padding: 16px;
                     spacing: 14px;
                     SettingRow {
                         title: "Подключаться при запуске Windows";
@@ -51,21 +58,29 @@ export component SettingsPage inherits VerticalLayout {
                 }
             }
 
-            SectionTitle { text: "Не предлагать исключение"; }
+            Section { text: "Тема"; }
+            Segments {
+                label: "Тема";
+                options: ["Как в Windows", "Светлая", "Тёмная"];
+                current: App.theme == ThemeMode.light ? 1 : App.theme == ThemeMode.dark ? 2 : 0;
+                chosen(i) => { App.set-theme(i == 1 ? ThemeMode.light : i == 2 ? ThemeMode.dark : ThemeMode.system); }
+            }
+
+            Section { text: "Не предлагать исключение"; }
             if App.ignored.length == 0: Note { text: "Здесь появятся игры, для которых вы выберете «Не спрашивать»."; }
             for path in App.ignored: Card {
                 HorizontalLayout {
-                    padding: 12px;
+                    padding: 16px;
                     spacing: 10px;
                     Note { text: path; wrap: char-wrap; horizontal-stretch: 1; vertical-alignment: center; }
                     VerticalLayout { alignment: center; Btn { text: "Спрашивать"; clicked => { App.unignore(path); } } }
                 }
             }
 
-            SectionTitle { text: "Журнал"; }
+            Section { text: "Журнал"; }
             Card {
                 VerticalLayout {
-                    padding: 12px;
+                    padding: 16px;
                     spacing: 10px;
                     Note { text: "Запуск, подключение, исключения и ошибки. Ключа VPN в журнале нет, но есть адрес сервера и пути к программам."; }
                     HorizontalLayout {
@@ -75,10 +90,10 @@ export component SettingsPage inherits VerticalLayout {
                 }
             }
 
-            SectionTitle { text: "О программе"; }
+            Section { text: "О программе"; }
             Card {
                 VerticalLayout {
-                    padding: 12px;
+                    padding: 16px;
                     spacing: 8px;
                     Label { text: "Версия " + App.version; }
                     // Attribution required by the Slint royalty-free licence.

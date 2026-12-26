@@ -1,102 +1,110 @@
 import { Theme } from "theme.slint";
-import { App, Phase } from "model.slint";
-import { Btn, Card, Label, Note } from "widgets.slint";
+import { App, Phase, Status } from "model.slint";
+import { Avatar, Btn, Card, Icon, Label, Note, Press } from "widgets.slint";
 
-component Lane inherits HorizontalLayout {
+component Lane inherits Card {
     in property <string> title;
     in property <string> down;
     in property <string> up;
+    in property <image> icon;
     in property <color> tint;
     in property <bool> active;
-    padding: 12px;
-    spacing: 10px;
-    VerticalLayout {
-        alignment: center;
-        Rectangle { width: 4px; height: 22px; border-radius: 2px; background: active ? tint : Theme.line; }
+    horizontal-stretch: 1;
+    // Equal widths, whatever the numbers are.
+    preferred-width: 0px;
+
+    HorizontalLayout {
+        padding: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 12px;
+                background: active ? tint.with-alpha(18%) : Theme.surface-hover;
+                animate background { duration: 200ms; }
+                Icon { source: root.icon; tint: active ? root.tint : Theme.muted; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text { text: title; color: active ? tint : Theme.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+            Text { text: "↓ " + down; color: active ? Theme.text : Theme.muted; font-size: 16px; font-weight: 600; overflow: elide; }
+            Text { text: "↑ " + up; color: Theme.muted; font-size: 12px; overflow: elide; }
+        }
     }
-    Label { text: title; horizontal-stretch: 1; }
-    Text { text: "↓ " + down; color: active ? Theme.text : Theme.muted; font-size: 13px; vertical-alignment: center; }
-    Text { text: "↑ " + up; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+}
+
+component PowerButton inherits Rectangle {
+    // Below 1 in a low window.
+    in property <float> scale: 1;
+    // An invitation to press while off, the state of the connection otherwise.
+    property <bool> idle: App.phase == Phase.off || App.phase == Phase.no-profile || App.phase == Phase.no-service;
+    property <color> face: Status.busy ? Theme.raised : idle ? Theme.accent : Status.tint;
+    property <color> glow: face;
+    width: 250px * scale;
+    height: 220px * scale;
+    animate face, glow { duration: 300ms; easing: ease-out; }
+
+    Rectangle {
+        width: 300px * scale;
+        height: self.width;
+        background: @radial-gradient(circle, glow.with-alpha(Theme.dark ? 42% : 30%) 0%, glow.with-alpha(Theme.dark ? 14% : 10%) 45%, glow.with-alpha(0%) 70%);
+    }
+    Rectangle {
+        width: 176px * scale;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: face.with-alpha(16%);
+        border-width: 1px;
+        border-color: face.with-alpha(35%);
+    }
+    // Moves only while something is going on, so it costs nothing next to a game.
+    if Status.busy: Image {
+        width: 176px * scale;
+        height: self.width;
+        source: @image-url("icons/spinner.svg");
+        colorize: Theme.text;
+        transform-rotation: 360deg * mod(animation-tick(), 1100ms) / 1100ms;
+    }
+    button := Press {
+        width: (self.pressed ? 132px : self.hover ? 142px : 138px) * scale;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.face;
+        label: Status.action;
+        enabled: Status.can-toggle;
+        clicked => { App.toggle-connection(); }
+        animate width { duration: 140ms; easing: ease-out; }
+        Icon {
+            width: 58px * scale;
+            height: self.width;
+            source: @image-url("icons/power.svg");
+            tint: Status.busy ? Theme.text : root.idle ? Theme.on-accent : Theme.on-tint;
+        }
+    }
 }
 
 export component HomePage inherits VerticalLayout {
     property <bool> live: App.phase == Phase.on || App.phase == Phase.waiting;
-    property <bool> busy: App.phase == Phase.connecting || App.phase == Phase.reconnecting || App.phase == Phase.disconnecting || App.phase == Phase.starting;
-    property <color> tint: App.phase == Phase.on ? Theme.tunnel
-        : App.phase == Phase.waiting || App.phase == Phase.no-tunnel ? Theme.direct
-        : App.phase == Phase.error ? Theme.danger : Theme.muted;
-    property <string> headline: App.phase == Phase.on ? "Защищено"
-        : App.phase == Phase.connecting ? "Подключение…"
-        : App.phase == Phase.reconnecting ? "Восстанавливаем связь…"
-        : App.phase == Phase.disconnecting ? "Отключение…"
-        : App.phase == Phase.waiting ? "VPN выключен"
-        : App.phase == Phase.error ? "Не удалось подключиться"
-        : App.phase == Phase.no-service ? "Служба не запущена"
-        : App.phase == Phase.starting ? "Запуск…"
-        : App.phase == Phase.no-tunnel ? "Включён без туннеля"
-        : App.phase == Phase.no-profile ? "VPN выключен" : "Не подключено";
-    property <string> details: App.phase == Phase.on ? App.profile-name + " · " + App.uptime
-        : App.phase == Phase.reconnecting ? "Исключения идут напрямую, остальное заблокировано"
-        : App.phase == Phase.waiting ? "Прямые соединения игр сохранятся до выхода из них"
-        : App.phase == Phase.error ? App.error-text
-        : App.phase == Phase.no-service ? (App.service-note != "" ? App.service-note : "Нажмите кнопку, чтобы запустить")
-        : App.phase == Phase.starting ? "Если Windows спросит разрешение, подтвердите его"
-        : App.phase == Phase.no-tunnel ? "Нет профиля: трафик идёт напрямую, защиты нет"
-        : App.phase == Phase.no-profile ? "Профиля нет: включить можно, но туннеля не будет"
-        : App.phase == Phase.off ? "Трафик идёт напрямую, минуя VPN" : App.profile-name;
-    property <bool> can-toggle: App.phase != Phase.starting && App.phase != Phase.disconnecting;
 
-    padding: 16px;
-    spacing: 14px;
+    padding: 20px;
+    spacing: 12px;
 
-    Rectangle { vertical-stretch: 1; min-height: 4px; }
+    Rectangle { vertical-stretch: 1; }
 
     HorizontalLayout {
         alignment: center;
-        power := Rectangle {
-            width: 136px;
-            height: 136px;
-            border-radius: 68px;
-            background: Theme.surface;
-            border-width: focus.has-focus ? 6px : 4px;
-            border-color: root.tint;
-            opacity: root.can-toggle ? 1 : 0.5;
-            animate border-color { duration: 200ms; }
-
-            accessible-role: button;
-            accessible-label: App.phase == Phase.on || App.phase == Phase.no-tunnel || (root.busy && App.phase != Phase.starting) ? "Отключить VPN" : "Подключить VPN";
-            accessible-enabled: root.can-toggle;
-            accessible-action-default => { if (root.can-toggle) { App.toggle-connection(); } }
-
-            Path {
-                width: 52px;
-                height: 52px;
-                viewbox-width: 24;
-                viewbox-height: 24;
-                stroke: root.tint;
-                stroke-width: 4px;
-                commands: "M12 3 L12 12 M6.3 6.8 A8 8 0 1 0 17.7 6.8";
-            }
-            touch := TouchArea {
-                enabled: root.can-toggle;
-                mouse-cursor: pointer;
-                clicked => { App.toggle-connection(); }
-            }
-            focus := FocusScope {
-                enabled: root.can-toggle;
-                focus-on-click: false;
-                key-pressed(e) => {
-                    if (e.text == " " || e.text == Key.Return) { App.toggle-connection(); return accept; }
-                    reject
-                }
-            }
-        }
+        PowerButton { scale: root.height < 570px ? 0.72 : 1; }
     }
 
     VerticalLayout {
         spacing: 4px;
-        Text { text: root.headline; color: Theme.text; font-size: 21px; font-weight: 600; horizontal-alignment: center; }
-        Note { text: root.details; horizontal-alignment: center; font-size: 13px; }
+        Text { text: Status.headline; color: Theme.text; font-size: 24px; font-weight: 700; horizontal-alignment: center; }
+        Note { text: Status.details; horizontal-alignment: center; font-size: 13px; }
     }
 
     if App.phase == Phase.no-profile || App.phase == Phase.no-tunnel: HorizontalLayout {
@@ -104,26 +112,33 @@ export component HomePage inherits VerticalLayout {
         Btn { text: "Импортировать .conf"; primary: true; clicked => { App.import-profile(); } }
     }
 
-    Rectangle { vertical-stretch: 1; min-height: 4px; }
+    Rectangle { vertical-stretch: 1; }
 
-    Card {
-        VerticalLayout {
-            Lane { title: "Через VPN"; down: App.tunnel-down; up: App.tunnel-up; tint: Theme.tunnel; active: App.phase == Phase.on; }
-            Rectangle { height: 1px; background: Theme.line; }
-            Lane { title: "Напрямую"; down: App.direct-down; up: App.direct-up; tint: Theme.direct; active: root.live; }
-        }
+    HorizontalLayout {
+        spacing: 12px;
+        Lane { title: "Через VPN"; icon: @image-url("icons/shield.svg"); down: App.tunnel-down; up: App.tunnel-up; tint: Theme.tunnel; active: App.phase == Phase.on; }
+        Lane { title: "Напрямую"; icon: @image-url("icons/direct.svg"); down: App.direct-down; up: App.direct-up; tint: Theme.direct; active: root.live; }
     }
 
     Card {
         HorizontalLayout {
-            padding: 12px;
-            spacing: 10px;
+            padding: 14px;
+            spacing: 12px;
+            if App.home-games.length > 0: HorizontalLayout {
+                spacing: 6px;
+                for g in App.home-games: VerticalLayout {
+                    alignment: center;
+                    Avatar { size: 34px; icon: g.icon; letter: g.letter; tone: g.tone; }
+                }
+            }
             VerticalLayout {
                 horizontal-stretch: 1;
+                alignment: center;
                 spacing: 2px;
                 Label { text: App.game-count == 0 ? "Игр в исключениях нет" : "Игр в исключениях: " + App.game-count; }
                 Note {
                     text: App.pending-count > 0 ? "Ждут перезапуска: " + App.pending-count
+                        : App.game-count == 0 ? "Добавьте игру, и она пойдёт мимо VPN"
                         : "Они подключаются напрямую, без VPN";
                     color: App.pending-count > 0 ? Theme.direct : Theme.muted;
                 }
