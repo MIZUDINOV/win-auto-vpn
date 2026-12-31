@@ -42,6 +42,9 @@ pub struct Engine {
     router: Arc<Router>,
     egress: Arc<Egress>,
     wireguard: Option<WireGuard>,
+    server_v6: bool,
+    /// Interface that WireGuard's socket is on, `None` if it needs a new one.
+    server_on: Option<u32>,
     sweeper: tokio::task::JoinHandle<()>,
     thread: Option<JoinHandle<()>>,
     /// The reader may never go idle under load, so it checks this as well.
@@ -120,6 +123,8 @@ impl Engine {
             router,
             egress,
             wireguard: Some(wireguard),
+            server_v6: endpoint.is_ipv6(),
+            server_on: family(physical, endpoint.is_ipv6()),
             sweeper,
             thread: Some(thread),
             stop,
@@ -147,25 +152,34 @@ impl Engine {
         &self.router.stats
     }
 
-    /// Moves outgoing sockets to another physical interface.
-    pub async fn set_physical(&self, p: Physical) -> io::Result<()> {
+    /// Moves outgoing sockets to another physical interface. IPv4 and IPv6 are
+    /// separate: a change of one must not interrupt a match that uses the other.
+    pub async fn set_physical(&mut self, p: Physical) -> io::Result<()> {
+        let old = self.egress.physical();
         self.egress.set(p);
-        self.router.udp.reset();
-        if p == Physical::default() {
+        for v6 in changed_families(old, p) {
+            self.router.udp.reset(v6);
+        }
+        let now = family(p, self.server_v6);
+        if self.wireguard.is_none() || (now.is_some() && now == self.server_on) {
             return Ok(());
         }
-        match &self.wireguard {
-            Some(w) => w.rebind().await,
-            None => Ok(()),
+        if p == Physical::default() {
+            self.server_on = None;
+            return Ok(());
         }
+        self.restart_tunnel().await
     }
 
     /// Restarts WireGuard with a new socket and handshake, on the same server.
-    pub async fn restart_tunnel(&self) -> io::Result<()> {
-        match &self.wireguard {
-            Some(w) => w.rebind().await,
-            None => Ok(()),
+    pub async fn restart_tunnel(&mut self) -> io::Result<()> {
+        if let Some(w) = &self.wireguard {
+            // Stays so after a failure, and the next network change tries again.
+            self.server_on = None;
+            w.rebind().await?;
+            self.server_on = family(self.egress.physical(), self.server_v6);
         }
+        Ok(())
     }
 
     /// Ends the VPN but keeps direct connections working.
@@ -193,8 +207,38 @@ impl Engine {
     }
 }
 
+fn family(p: Physical, v6: bool) -> Option<u32> {
+    if v6 { p.v6 } else { p.v4 }
+}
+
+/// Address families (`true` is IPv6) whose interface is not the same any more.
+fn changed_families(old: Physical, new: Physical) -> impl Iterator<Item = bool> {
+    [false, true]
+        .into_iter()
+        .filter(move |v6| family(old, *v6) != family(new, *v6))
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_changed_address_family_is_reset() {
+        let on = |v4, v6| Physical { v4, v6 };
+        let changed = |old, new| changed_families(old, new).collect::<Vec<_>>();
+        let both = on(Some(7), Some(7));
+        assert!(changed(both, both).is_empty());
+        // Unstable IPv6 on the same adapter.
+        assert_eq!(changed(both, on(Some(7), None)), [true]);
+        assert_eq!(changed(on(Some(7), None), both), [true]);
+        assert_eq!(changed(both, on(Some(9), Some(7))), [false]);
+        assert_eq!(changed(both, on(Some(9), Some(9))), [false, true]);
+        assert_eq!(changed(both, Physical::default()), [false, true]);
     }
 }

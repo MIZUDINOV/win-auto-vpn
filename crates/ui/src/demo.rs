@@ -378,7 +378,7 @@ impl Backend for Demo {
             id,
             name: "Sample Racer".into(),
             path: SAMPLE_PATH.into(),
-            pid: 1,
+            pids: vec![1],
         })));
     }
 }

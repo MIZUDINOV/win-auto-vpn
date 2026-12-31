@@ -3,7 +3,7 @@ use vpn_core::games::InstalledGame;
 use vpn_core::rules::ExclusionGroup;
 
 /// Bumped on every incompatible change; both sides must match.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisconnectMode {
@@ -106,8 +106,9 @@ pub enum ServerMsg {
     },
     State(Box<AppState>),
     Traffic(Traffic),
+    /// A new offer, or a known one (same `id`) that has changed.
     Offer(Offer),
-    /// The offered game has exited or was handled elsewhere.
+    /// The offer was answered, handled elsewhere or is out of date.
     OfferClosed {
         offer: u64,
     },
@@ -187,8 +188,10 @@ pub struct Traffic {
 pub struct Offer {
     pub id: u64,
     pub name: String,
+    /// The program that was noticed first. It may have exited already.
     pub path: String,
-    pub pid: u32,
+    /// Running programs of the game. Empty once the game has exited.
+    pub pids: Vec<u32>,
 }
 
 #[cfg(test)]

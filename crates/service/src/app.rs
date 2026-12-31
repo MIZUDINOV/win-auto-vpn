@@ -87,7 +87,7 @@ pub async fn run(
 ) -> io::Result<()> {
     // Fails if the service already runs, before anything of it is disturbed.
     let first_pipe = pipe::create_server(true)?;
-    let config = store.load();
+    let config = store.load()?;
     // Needed for the verdicts of programs that are running already.
     let library = tokio::task::spawn_blocking(library::scan)
         .await
@@ -282,6 +282,9 @@ impl App {
         };
         // The network may have changed while connecting.
         self.on_routes().await;
+        if matches!(self.vpn, Vpn::On { .. }) {
+            self.offer_running_games();
+        }
     }
 
     async fn disconnect(&mut self) {
@@ -338,9 +341,11 @@ impl App {
 
     async fn on_tick(&mut self) {
         lock(&self.table).prune();
-        for offer in self.games.expired(&lock(&self.table)) {
-            self.broadcast(ServerMsg::OfferClosed { offer });
+        let (changed, closed) = self.games.follow_offers(&lock(&self.table), Instant::now());
+        for offer in changed {
+            self.broadcast(ServerMsg::Offer(offer));
         }
+        self.close_offers(closed);
         let new = self.games.track(&lock(&self.table), &self.config.groups);
         if new {
             let running = lock(&self.table)
@@ -472,7 +477,7 @@ impl App {
 
     fn inspect(&mut self, pid: u32, parent: u32) {
         let table = lock(&self.table);
-        let (Some(key), Some(path)) = (table.key(pid), table.path(pid).map(str::to_owned)) else {
+        let Some(path) = table.path(pid).map(str::to_owned) else {
             return;
         };
         let parent = table.path(parent).map(str::to_owned);
@@ -486,11 +491,38 @@ impl App {
             process::company_name,
         );
         // Without a VPN every game is direct anyway.
-        if matches!(self.vpn, Vpn::On { .. })
-            && let Some(offer) = self.games.on_start(key, &path, &c.groups, &c.ignored)
-        {
+        if matches!(self.vpn, Vpn::On { .. }) {
+            self.offer(&path);
+        }
+    }
+
+    /// Offers to exclude the game that the running program `path` belongs to,
+    /// unless the user has decided about it.
+    fn offer(&mut self, path: &str) {
+        let c = &self.config;
+        let offer = self
+            .games
+            .offer(path, &lock(&self.table), &c.groups, &c.ignored);
+        if let Some(offer) = offer {
             tracing::info!("offering to exclude {:?}: {}", offer.name, offer.path);
             self.broadcast(ServerMsg::Offer(offer));
+        }
+    }
+
+    /// Games that were started before the VPN go through it from now on.
+    fn offer_running_games(&mut self) {
+        let running: BTreeSet<String> = lock(&self.table)
+            .running_paths()
+            .map(|(_, path)| path.to_owned())
+            .collect();
+        for path in running {
+            self.offer(&path);
+        }
+    }
+
+    fn close_offers(&self, ids: Vec<u64>) {
+        for offer in ids {
+            self.broadcast(ServerMsg::OfferClosed { offer });
         }
     }
 
@@ -741,6 +773,8 @@ impl App {
     /// New rules apply to processes that start from now on.
     fn apply_groups(&mut self) -> Result<(), String> {
         lock(&self.table).set_policy(policy(&self.config.groups, &self.games.library));
+        let closed = self.games.close_known(&self.config.groups);
+        self.close_offers(closed);
         self.log_groups();
         self.save()
     }
@@ -1082,7 +1116,7 @@ Endpoint = 192.0.2.1:51820
         app.command(remove.clone()).await.unwrap();
         assert!(app.config.groups.is_empty());
         // The answer must survive a restart of the service as well.
-        app.config = app.store.load();
+        app.config = app.store.load().unwrap();
         app.command(add.clone()).await.unwrap();
         assert_eq!(app.config.groups, full);
 
@@ -1139,7 +1173,7 @@ Endpoint = 192.0.2.1:51820
         );
         first.on_tick().await;
 
-        let mut second = app("found", first.store.load());
+        let mut second = app("found", first.store.load().unwrap());
         assert_eq!(second.state().groups[0].candidates, [guard]);
         second
             .command(ClientMsg::AnswerCandidate {
@@ -1149,7 +1183,7 @@ Endpoint = 192.0.2.1:51820
             })
             .await
             .unwrap();
-        let saved = second.store.load();
+        let saved = second.store.load().unwrap();
         assert!(saved.found.values().all(BTreeSet::is_empty));
         assert_eq!(saved.groups[0].rules.len(), 2);
         remove_dir(&second);
@@ -1216,5 +1250,49 @@ Endpoint = 192.0.2.1:51820
         assert!(!too_long(&mut since, true, after(31)));
         assert!(!too_long(&mut since, true, after(60)));
         assert!(too_long(&mut since, true, after(61)));
+    }
+
+    fn run_program(app: &App, pid: u32, path: &str) {
+        lock(&app.table).on_start(vpn_core::process::ProcessStart {
+            key: vpn_core::ProcessKey { pid, created: 1 },
+            parent_pid: 0,
+            path: Some(path.into()),
+        });
+    }
+
+    #[tokio::test]
+    async fn a_game_started_before_the_vpn_is_offered_once() {
+        let mut app = app("before", Config::default());
+        with_library_game(&mut app, r"D:\Steam\common\Race");
+        run_program(&app, u32::MAX - 1, r"d:\steam\common\race\race.exe");
+        run_program(&app, u32::MAX - 2, r"d:\steam\common\race\crash.exe");
+        run_program(&app, u32::MAX - 3, r"d:\tools\tool.exe");
+        let mut events = app.events.subscribe();
+        // The second time stands for a reconnection.
+        app.offer_running_games();
+        app.offer_running_games();
+        assert!(matches!(
+            events.try_recv().as_deref(),
+            Ok(ServerMsg::Offer(o)) if o.name == "Game" && o.pids.len() == 2
+        ));
+        assert!(events.try_recv().is_err());
+        remove_dir(&app);
+    }
+
+    #[tokio::test]
+    async fn adding_a_game_from_the_list_closes_its_offer() {
+        let mut app = app("offer", Config::default());
+        let add = with_library_game(&mut app, r"D:\Steam\common\Race");
+        run_program(&app, u32::MAX - 1, r"d:\steam\common\race\race.exe");
+        app.offer_running_games();
+        let id = app.games.open_offers()[0].id;
+        let mut events = app.events.subscribe();
+        app.command(add).await.unwrap();
+        assert!(matches!(
+            events.try_recv().as_deref(),
+            Ok(ServerMsg::OfferClosed { offer }) if *offer == id
+        ));
+        assert!(app.games.open_offers().is_empty());
+        remove_dir(&app);
     }
 }

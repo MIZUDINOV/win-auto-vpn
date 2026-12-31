@@ -54,6 +54,8 @@ pub enum ConfError {
     Missing(&'static str),
     #[error("Поддерживается ровно один сервер ([Peer]) в файле")]
     PeerCount,
+    #[error("Это профиль AmneziaWG, он не поддерживается. Нужен обычный профиль WireGuard")]
+    Amnezia,
     #[error("Профиль направляет в VPN не весь трафик: в AllowedIPs нужен 0.0.0.0/0")]
     NotFullTunnel,
 }
@@ -155,6 +157,9 @@ pub fn parse(text: &str) -> Result<TunnelConfig, ConfError> {
                     allowed.push(net(item).ok_or(ConfError::Value(n, "AllowedIPs"))?);
                 }
             }
+            (Section::Interface, name) if changes_protocol(name, value) => {
+                return Err(ConfError::Amnezia);
+            }
             // Unknown fields, including script hooks, are ignored.
             _ => {}
         }
@@ -188,6 +193,21 @@ pub fn parse(text: &str) -> Result<TunnelConfig, ConfError> {
         keepalive,
         ipv6,
     })
+}
+
+/// Fields of AmneziaWG that change the packets themselves, so an ordinary
+/// client gets no answer. Its other fields (`Jc`, `Jmin`, `Jmax`) only add junk
+/// that an ordinary server ignores, and the usual values change nothing.
+fn changes_protocol(name: &str, value: &str) -> bool {
+    let usual = match name {
+        "s1" | "s2" | "s3" | "s4" => 0,
+        "h1" => 1,
+        "h2" => 2,
+        "h3" => 3,
+        "h4" => 4,
+        _ => return false,
+    };
+    value.parse() != Ok(usual)
 }
 
 /// Accepts a default route or the usual pair of `/1` routes.
@@ -245,4 +265,45 @@ fn parse_endpoint(value: &str) -> Option<Endpoint> {
         host: host.to_owned(),
         port,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(interface: &str) -> Result<TunnelConfig, ConfError> {
+        parse(&format!(
+            "[Interface]
+PrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+Address = 10.0.0.2/32
+DNS = 10.0.0.1
+{interface}
+[Peer]
+PublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+AllowedIPs = 0.0.0.0/0
+Endpoint = 192.0.2.1:51820
+"
+        ))
+    }
+
+    #[test]
+    fn profiles_of_amnezia_are_refused() {
+        for field in [
+            "S1 = 86",
+            "s2=15",
+            "S4 = 7",
+            "H1 = 1148675309",
+            "H4 = 5-900",
+        ] {
+            let error = with(&format!("Jc = 4\n{field}")).unwrap_err();
+            assert_eq!(error, ConfError::Amnezia, "{field}");
+        }
+    }
+
+    #[test]
+    fn amnezia_fields_that_change_nothing_are_accepted() {
+        let usual = "Jc = 4\nJmin = 40\nJmax = 70\nS1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4";
+        assert!(with(usual).is_ok());
+        assert!(with("").is_ok());
+    }
 }

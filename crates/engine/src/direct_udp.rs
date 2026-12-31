@@ -227,16 +227,22 @@ impl DirectUdp {
             .collect()
     }
 
-    /// Closes outgoing sockets after a change of the physical interface; they
-    /// are reopened on the next packet.
-    pub fn reset(&self) {
-        for e in self.lock().values_mut() {
-            e.relay = None;
-        }
+    /// Closes outgoing sockets of one address family after a change of its
+    /// physical interface; they are reopened on the next packet.
+    pub fn reset(&self, v6: bool) {
+        close_relays(&mut self.lock(), v6);
     }
 
     pub fn clear(&self) {
         self.lock().clear();
+    }
+}
+
+fn close_relays(entries: &mut HashMap<SocketAddr, Entry>, v6: bool) {
+    for (local, e) in entries {
+        if local.is_ipv6() == v6 {
+            e.relay = None;
+        }
     }
 }
 
@@ -251,5 +257,36 @@ pub fn is_link_scoped(ip: IpAddr) -> bool {
             a.is_multicast() || a.is_broadcast() || a.is_link_local() || a.is_unspecified()
         }
         IpAddr::V6(a) => a.is_multicast() || a.is_unicast_link_local() || a.is_unspecified(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_change_of_ipv6_leaves_ipv4_relays_open() {
+        let v4: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+        let v6: SocketAddr = "[fd00::2]:5000".parse().unwrap();
+        let mut entries = HashMap::new();
+        for local in [v4, v6] {
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let relay = Relay {
+                socket,
+                reader: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+                remotes: HashMap::new(),
+            };
+            let entry = Entry {
+                owner: None,
+                last: Instant::now(),
+                relay: Some(relay),
+            };
+            entries.insert(local, entry);
+        }
+        close_relays(&mut entries, true);
+        assert!(entries[&v4].relay.is_some());
+        assert!(entries[&v6].relay.is_none());
+        close_relays(&mut entries, false);
+        assert!(entries[&v4].relay.is_none());
     }
 }

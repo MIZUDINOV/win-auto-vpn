@@ -1,7 +1,6 @@
 //! Turns service state into view models and user actions into messages.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +17,7 @@ use vpn_ipc::*;
 
 use crate::backend::{Backend, BackendEvent};
 use crate::icons::{self, Icons};
+use crate::offers::Offers;
 use crate::tray::{Tint, Tray, TrayAction};
 use crate::{
     App, FoundItem, GameItem, MainWindow, MemberItem, OfferWindow, Phase, ThemeMode, prefs, win,
@@ -64,8 +64,7 @@ pub struct Controller {
     icons: Icons,
     /// The button was pressed while the service was not running.
     connect_after_start: Cell<bool>,
-    offers: RefCell<VecDeque<Offer>>,
-    showing: RefCell<Option<Offer>>,
+    offers: RefCell<Offers>,
     toast_timer: Timer,
     tick: Timer,
 }
@@ -102,7 +101,6 @@ impl Controller {
             }),
             connect_after_start: Cell::default(),
             offers: RefCell::default(),
-            showing: RefCell::default(),
             toast_timer: Timer::default(),
             tick: Timer::default(),
         });
@@ -167,24 +165,13 @@ impl Controller {
             }
             BackendEvent::Msg(ServerMsg::Traffic(t)) => self.render_traffic(t),
             BackendEvent::Msg(ServerMsg::Offer(o)) => {
-                // The service repeats open offers when it resends its state.
-                let same = |x: &Offer| x.id == o.id;
-                if self.offers.borrow().iter().any(same)
-                    || self.showing.borrow().as_ref().is_some_and(same)
-                {
-                    return;
-                }
-                self.offers.borrow_mut().push_back(o);
+                self.offers.borrow_mut().update(o);
+                self.render_offer();
                 self.pump_offers();
             }
             BackendEvent::Msg(ServerMsg::OfferClosed { offer }) => {
-                self.offers.borrow_mut().retain(|o| o.id != offer);
-                if self
-                    .showing
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|o| o.id == offer)
-                {
+                let shown = self.offers.borrow_mut().close(offer);
+                if shown {
                     self.hide_offer();
                 }
             }
@@ -438,18 +425,15 @@ impl Controller {
 
     /// Shows the next offer, unless a full-screen program is running.
     fn pump_offers(self: &Rc<Self>) {
-        if self.showing.borrow().is_some()
-            || self.offers.borrow().is_empty()
-            || win::is_full_screen()
-        {
-            return;
-        }
-        let Some(offer) = self.offers.borrow_mut().pop_front() else {
+        let Some(offer) = self.offers.borrow_mut().next(win::is_full_screen) else {
             return;
         };
-        if let Ok(w) = crate::as_popup(|| self.open_offer(&offer)) {
-            *self.offer_window.borrow_mut() = Some(w);
-            *self.showing.borrow_mut() = Some(offer);
+        match crate::as_popup(|| self.open_offer(&offer)) {
+            Ok(w) => *self.offer_window.borrow_mut() = Some(w),
+            Err(e) => {
+                tracing::error!("cannot show an offer: {e}");
+                self.offers.borrow_mut().take_shown();
+            }
         }
     }
 
@@ -461,6 +445,7 @@ impl Controller {
         w.set_letter(letter);
         w.set_tone(tone);
         w.set_game_icon(self.offer_icon(offer));
+        w.set_running(!offer.pids.is_empty());
 
         let reply = |answer, close| {
             let weak = Rc::downgrade(self);
@@ -479,12 +464,7 @@ impl Controller {
         win::never_activate(w.window());
         // Until the first event-loop turn the window reports a scale of 1.
         place_offer(&w, win::primary_scale() / w.window().scale_factor());
-        let weak = w.as_weak();
-        Timer::single_shot(Duration::from_millis(50), move || {
-            if let Some(w) = weak.upgrade() {
-                place_offer(&w, 1.0);
-            }
-        });
+        place_offer_soon(&w);
         Ok(w)
     }
 
@@ -494,13 +474,17 @@ impl Controller {
     }
 
     fn render_offer(&self) {
-        if let (Some(w), Some(o)) = (&*self.offer_window.borrow(), &*self.showing.borrow()) {
+        if let (Some(w), Some(o)) = (&*self.offer_window.borrow(), self.offers.borrow().shown()) {
             w.set_game_icon(self.offer_icon(o));
+            let running = !o.pids.is_empty();
+            if w.get_running() != running {
+                w.set_running(running);
+                place_offer_soon(w);
+            }
         }
     }
 
     fn hide_offer(&self) {
-        *self.showing.borrow_mut() = None;
         if let Some(w) = self.offer_window.borrow_mut().take() {
             let _ = w.hide();
             // This may run inside a callback of that very window.
@@ -509,7 +493,7 @@ impl Controller {
     }
 
     fn answer(&self, answer: OfferAnswer, close: bool) {
-        let offer = self.showing.borrow_mut().take();
+        let offer = self.offers.borrow_mut().take_shown();
         self.hide_offer();
         if let Some(o) = offer {
             self.send(ClientMsg::AnswerOffer {
@@ -517,7 +501,7 @@ impl Controller {
                 answer,
             });
             if close {
-                self.backend.close_game(&[o.pid]);
+                self.backend.close_game(&o.pids);
             }
         }
     }
@@ -680,6 +664,16 @@ fn window_theme(theme: ThemeMode) -> Option<WinTheme> {
         ThemeMode::Light => Some(WinTheme::Light),
         ThemeMode::Dark => Some(WinTheme::Dark),
     }
+}
+
+/// Places the popup once its new size is known.
+fn place_offer_soon(w: &OfferWindow) {
+    let weak = w.as_weak();
+    Timer::single_shot(Duration::from_millis(50), move || {
+        if let Some(w) = weak.upgrade() {
+            place_offer(&w, 1.0);
+        }
+    });
 }
 
 /// Moves the popup to the bottom right corner. `correction` scales the size

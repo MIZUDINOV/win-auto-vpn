@@ -7,6 +7,7 @@ mod client;
 mod controller;
 mod demo;
 mod icons;
+mod offers;
 mod prefs;
 mod tray;
 mod win;

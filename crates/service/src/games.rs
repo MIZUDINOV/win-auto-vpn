@@ -5,11 +5,14 @@ use std::time::{Duration, Instant};
 
 use vpn_core::games::{self, InstalledGame};
 use vpn_core::rules::{ExclusionGroup, RuleError};
-use vpn_core::{ProcessKey, ProcessTable, Role, paths};
+use vpn_core::{ProcessTable, Role, paths};
 use vpn_ipc::Offer;
 
 /// Programs started this soon after a game may belong to it.
 const RELATED_WINDOW: Duration = Duration::from_secs(60);
+/// How long an offer outlives its game. During a full-screen game the popup is
+/// held back, so only now can the user see it.
+const OFFER_AFTER_EXIT: Duration = Duration::from_secs(5 * 60);
 const MAX_CANDIDATES: usize = 8;
 const MAX_COMPANIES: usize = 4096;
 /// Makers of systems, engines and stores. Their name stands in the files of
@@ -28,7 +31,8 @@ struct Started {
 
 struct Pending {
     offer: Offer,
-    key: ProcessKey,
+    /// When the last program of the game exited.
+    exited: Option<Instant>,
     /// Install directory; what "do not ask" refers to.
     subject: String,
     game: InstalledGame,
@@ -65,17 +69,17 @@ impl Games {
         })
     }
 
-    /// Offer for a process that has just started, if it is an unknown game.
-    pub fn on_start(
+    /// Offer for a running program, if it belongs to an unknown game.
+    pub fn offer(
         &mut self,
-        key: ProcessKey,
         path: &str,
+        table: &ProcessTable,
         groups: &[ExclusionGroup],
         ignored: &[String],
     ) -> Option<Offer> {
         let (subject, game) = self.recognise(path)?;
         // A group that is switched off is a decision too.
-        let known = groups.iter().any(|g| belongs(g, path));
+        let known = groups.iter().any(|g| covers(g, path, &subject));
         if known || ignored.contains(&subject) || !self.asked.insert(subject.clone()) {
             return None;
         }
@@ -84,13 +88,13 @@ impl Games {
             id: self.next_offer,
             name: game.name.clone(),
             path: path.to_owned(),
-            pid: key.pid,
+            pids: running_in(table, &subject),
         };
         self.pending.insert(
             offer.id,
             Pending {
                 offer: offer.clone(),
-                key,
+                exited: None,
                 subject,
                 game,
             },
@@ -98,22 +102,42 @@ impl Games {
         Some(offer)
     }
 
-    /// Offers whose game has exited.
-    pub fn expired(&mut self, table: &ProcessTable) -> Vec<u64> {
-        let running: HashSet<_> = table.running_paths().map(|(k, _)| k).collect();
-        let gone: Vec<u64> = self
-            .pending
-            .values()
-            .filter(|p| !running.contains(&p.key))
-            .map(|p| p.offer.id)
-            .collect();
-        for id in &gone {
+    /// Follows the games of open offers. Returns the offers that have changed
+    /// and the ids of those that are closed now.
+    ///
+    /// The whole folder counts, not the program that was noticed first: that is
+    /// often a small starter that exits as soon as the game runs.
+    pub fn follow_offers(&mut self, table: &ProcessTable, now: Instant) -> (Vec<Offer>, Vec<u64>) {
+        let mut changed = Vec::new();
+        let mut closed = Vec::new();
+        for p in self.pending.values_mut() {
+            let pids = running_in(table, &p.subject);
+            if !pids.is_empty() {
+                p.exited = None;
+            } else if now.duration_since(*p.exited.get_or_insert(now)) >= OFFER_AFTER_EXIT {
+                closed.push(p.offer.id);
+                continue;
+            }
+            if p.offer.pids != pids {
+                p.offer.pids = pids;
+                changed.push(p.offer.clone());
+            }
+        }
+        for id in &closed {
             if let Some(p) = self.pending.remove(id) {
-                // The user had no chance to answer, so ask next time.
+                // No answer, so ask next time.
                 self.asked.remove(&p.subject);
             }
         }
-        gone
+        (changed, closed)
+    }
+
+    /// Closes offers of games that are in the list by now, and returns their ids.
+    pub fn close_known(&mut self, groups: &[ExclusionGroup]) -> Vec<u64> {
+        self.pending
+            .extract_if(|_, p| groups.iter().any(|g| covers(g, &p.offer.path, &p.subject)))
+            .map(|(id, _)| id)
+            .collect()
     }
 
     pub fn open_offers(&self) -> Vec<Offer> {
@@ -305,6 +329,27 @@ fn in_game_folder(groups: &[ExclusionGroup], id: &str, path: &str) -> bool {
         .any(|r| r.role == Role::Game && r.matcher.matches(path))
 }
 
+/// Sorted, so that two lists can be compared.
+fn running_in(table: &ProcessTable, dir: &str) -> Vec<u32> {
+    let mut pids: Vec<u32> = table
+        .running_paths()
+        .filter(|(_, path)| paths::is_inside(path, dir))
+        .map(|(key, _)| key.pid)
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// Whether the user has already decided about the game in the folder `dir`:
+/// the group owns its program `path`, or stands for another program in there.
+fn covers(group: &ExclusionGroup, path: &str, dir: &str) -> bool {
+    belongs(group, path)
+        || group
+            .rules
+            .iter()
+            .any(|r| r.role == Role::Game && paths::is_inside(r.matcher.value(), dir))
+}
+
 fn belongs(group: &ExclusionGroup, path: &str) -> bool {
     let enabled = ExclusionGroup {
         enabled: true,
@@ -322,6 +367,7 @@ mod tests {
     use vpn_core::Policy;
     use vpn_core::games::{Store, group_for_library};
     use vpn_core::process::ProcessStart;
+    use vpn_core::{ProcessKey, games::group_for_exe};
 
     const GAME: &str = r"d:\steam\common\race\race.exe";
     const STARTER: &str = r"d:\steam\common\race\starter.exe";
@@ -434,5 +480,88 @@ mod tests {
         w.games
             .consider(r"c:\x\y.exe", None, &w.groups, &w.rejected, company);
         assert_eq!(w.games.candidates(&w.groups[0].id), [OTHER]);
+    }
+
+    /// A world where the game is installed but not in the list, with an offer
+    /// made for its starter.
+    fn offered() -> (World, Offer) {
+        let mut w = World::new();
+        w.groups.clear();
+        w.games.library.push(InstalledGame {
+            store: Store::Steam,
+            name: "Race".into(),
+            dir: r"D:\Steam\common\Race".into(),
+        });
+        w.start(STARTER);
+        let offer = w.games.offer(STARTER, &w.table, &[], &[]).unwrap();
+        assert_eq!(offer.pids, [101]);
+        (w, offer)
+    }
+
+    #[test]
+    fn an_offer_outlives_the_starter_of_the_game() {
+        let (mut w, offer) = offered();
+        w.start(GAME);
+        assert!(
+            w.games.offer(GAME, &w.table, &[], &[]).is_none(),
+            "asked already"
+        );
+        w.table.on_exit(101, None);
+        // The popup must learn which program there is to close.
+        let game = Offer {
+            pids: vec![102],
+            ..offer
+        };
+        let start = Instant::now();
+        let (changed, closed) = w.games.follow_offers(&w.table, start);
+        assert_eq!((changed, closed), (vec![game.clone()], vec![]));
+        let later = start + OFFER_AFTER_EXIT * 10;
+        assert_eq!(w.games.follow_offers(&w.table, later), (vec![], vec![]));
+        assert_eq!(w.games.open_offers(), [game]);
+    }
+
+    #[test]
+    fn an_offer_can_still_be_answered_after_the_game() {
+        let (mut w, offer) = offered();
+        w.table.on_exit(101, None);
+        let start = Instant::now();
+        let over = Offer {
+            pids: vec![],
+            ..offer.clone()
+        };
+        let (changed, closed) = w.games.follow_offers(&w.table, start);
+        assert_eq!((changed, closed), (vec![over], vec![]));
+        // Nothing new, so nothing is sent again.
+        let soon = start + OFFER_AFTER_EXIT / 2;
+        assert_eq!(w.games.follow_offers(&w.table, soon), (vec![], vec![]));
+
+        // Another start of the game begins the wait anew.
+        w.start(GAME);
+        let (changed, _) = w.games.follow_offers(&w.table, soon);
+        assert_eq!(changed[0].pids, [102]);
+        w.table.on_exit(102, None);
+        let after = |t| start + OFFER_AFTER_EXIT + t;
+        let second = Duration::from_secs(1);
+        w.games.follow_offers(&w.table, after(second));
+        let (_, closed) = w.games.follow_offers(&w.table, after(second * 2));
+        assert!(closed.is_empty());
+        let (_, closed) = w.games.follow_offers(&w.table, after(OFFER_AFTER_EXIT * 2));
+        assert_eq!(closed, [offer.id]);
+        assert!(w.games.take_offer(offer.id).is_none());
+        // Without an answer the next start asks again.
+        assert!(w.games.offer(STARTER, &w.table, &[], &[]).is_some());
+    }
+
+    #[test]
+    fn adding_the_game_in_any_way_closes_its_offer() {
+        let folder = World::new().groups.remove(0);
+        for group in [folder, group_for_exe(GAME).unwrap()] {
+            let (mut w, offer) = offered();
+            assert!(w.games.close_known(&[]).is_empty());
+            let unrelated = group_for_exe(OTHER).unwrap();
+            assert!(w.games.close_known(&[unrelated]).is_empty());
+            assert_eq!(w.games.close_known(&[group]), [offer.id]);
+            assert!(w.games.open_offers().is_empty());
+        }
     }
 }

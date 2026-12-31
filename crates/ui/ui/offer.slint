@@ -8,7 +8,10 @@ export component OfferWindow inherits Window {
     in property <image> game-icon;
     in property <string> letter;
     in property <color> tone;
-    in-out property <bool> confirm;
+    /// The popup may appear after the game, if that ran in full screen.
+    in property <bool> running: true;
+    property <bool> asked;
+    property <bool> confirm: root.asked && root.running;
     callback exclude();
     callback restart();
     callback no();
@@ -45,13 +48,15 @@ export component OfferWindow inherits Window {
         Note {
             text: root.confirm
                 ? "За выход из матча бывает штраф. После закрытия запустите игру снова."
-                : "Игра увидит ваш обычный IP-адрес. Сейчас она идёт через VPN, изменение подействует после её перезапуска.";
+                : root.running
+                ? "Игра увидит ваш обычный IP-адрес. Сейчас она идёт через VPN, изменение подействует после её перезапуска."
+                : "Игра увидит ваш обычный IP-адрес. В этот раз она шла через VPN, изменение подействует со следующего запуска.";
             font-size: 13px;
         }
         if !root.confirm: VerticalLayout {
             spacing: 8px;
-            Btn { text: "При следующем запуске"; primary: true; clicked => { root.exclude(); } }
-            Btn { text: "Перезапустить сейчас"; clicked => { root.confirm = true; } }
+            Btn { text: root.running ? "При следующем запуске" : "Да, мимо VPN"; primary: true; clicked => { root.exclude(); } }
+            if root.running: Btn { text: "Перезапустить сейчас"; clicked => { root.asked = true; } }
             HorizontalLayout {
                 spacing: 8px;
                 Btn { horizontal-stretch: 1; text: "Нет"; clicked => { root.no(); } }
@@ -60,7 +65,7 @@ export component OfferWindow inherits Window {
         }
         if root.confirm: HorizontalLayout {
             spacing: 8px;
-            Btn { horizontal-stretch: 1; text: "Назад"; clicked => { root.confirm = false; } }
+            Btn { horizontal-stretch: 1; text: "Назад"; clicked => { root.asked = false; } }
             Btn { horizontal-stretch: 1; text: "Закрыть игру"; danger: true; clicked => { root.restart(); } }
         }
     }
