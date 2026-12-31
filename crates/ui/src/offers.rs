@@ -25,10 +25,10 @@ impl Offers {
         }
     }
 
-    /// The next offer for the popup, unless there is one in it already or a
-    /// full-screen program is running.
-    pub fn next(&mut self, is_full_screen: impl FnOnce() -> bool) -> Option<Offer> {
-        if self.shown.is_some() || self.waiting.is_empty() || is_full_screen() {
+    /// The next offer for the popup, unless there is one in it already or this
+    /// is a bad moment, such as a full-screen game.
+    pub fn next(&mut self, is_bad_moment: impl FnOnce() -> bool) -> Option<Offer> {
+        if self.shown.is_some() || self.waiting.is_empty() || is_bad_moment() {
             return None;
         }
         self.shown = self.waiting.pop_front();

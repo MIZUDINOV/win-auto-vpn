@@ -1,7 +1,7 @@
 import { ScrollView, AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { App, ThemeMode } from "model.slint";
-import { Btn, Card, Label, Note, PageHeader, PageTitle, SectionTitle, Segments, SettingRow } from "widgets.slint";
+import { App, Status, ThemeMode } from "model.slint";
+import { Btn, Card, Label, Note, PageHeader, PageTitle, SectionTitle, Segments, ServiceCard, SettingRow } from "widgets.slint";
 
 // Every group after the first one stands a little apart.
 component Section inherits VerticalLayout {
@@ -19,41 +19,52 @@ export component SettingsPage inherits VerticalLayout {
             spacing: 8px;
             padding: 20px;
 
-            SectionTitle { text: "VPN-профиль"; }
-            Card {
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 10px;
+            if !App.ready: ServiceCard { note: "Профиль и настройки сохранены и появятся, когда служба запустится."; }
+            if App.ready: VerticalLayout {
+                spacing: 8px;
+                SectionTitle { text: "VPN-профиль"; }
+                Card {
                     VerticalLayout {
-                        spacing: 2px;
-                        Label { text: App.has-profile ? App.profile-name : "Профиль не добавлен"; }
-                        Note { text: App.has-profile ? App.profile-endpoint : "Подойдёт файл .conf для WireGuard."; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-                        Btn { text: App.has-profile ? "Заменить" : "Импортировать .conf"; primary: !App.has-profile; clicked => { App.import-profile(); } }
-                        if App.has-profile: Btn { text: "Удалить"; danger: true; clicked => { App.remove-profile(); } }
+                        padding: 16px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Label { text: App.has-profile ? App.profile-name : "Профиль не добавлен"; }
+                            Note { text: App.has-profile ? App.profile-endpoint : "Подойдёт файл .conf для WireGuard."; }
+                            if Status.locked: Note { text: "Чтобы заменить профиль, отключите VPN."; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Btn {
+                                text: App.has-profile ? "Заменить" : "Импортировать .conf";
+                                primary: !App.has-profile;
+                                enabled: !Status.locked;
+                                clicked => { App.import-profile(); }
+                            }
+                            if App.has-profile: Btn { text: "Удалить"; danger: true; clicked => { App.ask-remove-profile = true; } }
+                        }
                     }
                 }
-            }
 
-            Section { text: "Подключение"; }
-            Card {
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 14px;
-                    SettingRow {
-                        title: "Подключаться при запуске Windows";
-                        note: "VPN включится до входа в систему.";
-                        checked: App.connect-on-boot;
-                        toggled(v) => { App.set-settings(App.allow-lan, v); }
-                    }
-                    SettingRow {
-                        title: "Доступ к локальной сети";
-                        note: "Принтеры, NAS и роутер доступны мимо VPN.";
-                        checked: App.allow-lan;
-                        toggled(v) => { App.set-settings(v, App.connect-on-boot); }
+                Section { text: "Подключение"; }
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 14px;
+                        SettingRow {
+                            title: "Подключаться сразу";
+                            note: "VPN включится, как только вы откроете программу. Вместе с Windows она сама не запускается.";
+                            checked: App.connect-on-boot;
+                            toggled(v) => { App.set-settings(App.allow-lan, v); }
+                        }
+                        SettingRow {
+                            title: "Доступ к локальной сети";
+                            note: Status.locked ? "Принтеры, NAS и роутер доступны мимо VPN. Чтобы изменить, отключите VPN." : "Принтеры, NAS и роутер доступны мимо VPN.";
+                            checked: App.allow-lan;
+                            enabled: !Status.locked;
+                            toggled(v) => { App.set-settings(v, App.connect-on-boot); }
+                        }
                     }
                 }
             }
@@ -66,14 +77,17 @@ export component SettingsPage inherits VerticalLayout {
                 chosen(i) => { App.set-theme(i == 1 ? ThemeMode.light : i == 2 ? ThemeMode.dark : ThemeMode.system); }
             }
 
-            Section { text: "Не предлагать исключение"; }
-            if App.ignored.length == 0: Note { text: "Здесь появятся игры, для которых вы выберете «Не спрашивать»."; }
-            for path in App.ignored: Card {
-                HorizontalLayout {
-                    padding: 16px;
-                    spacing: 10px;
-                    Note { text: path; wrap: char-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                    VerticalLayout { alignment: center; Btn { text: "Спрашивать"; clicked => { App.unignore(path); } } }
+            if App.ready: VerticalLayout {
+                spacing: 8px;
+                Section { text: "Не предлагать исключение"; }
+                if App.ignored.length == 0: Note { text: "Здесь появятся игры, для которых вы выберете «Не спрашивать»."; }
+                for path in App.ignored: Card {
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Note { text: path; wrap: char-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                        VerticalLayout { alignment: center; Btn { text: "Спрашивать"; clicked => { App.unignore(path); } } }
+                    }
                 }
             }
 

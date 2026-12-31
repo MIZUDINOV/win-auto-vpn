@@ -56,7 +56,7 @@ export component OfferWindow inherits Window {
         if !root.confirm: VerticalLayout {
             spacing: 8px;
             Btn { text: root.running ? "При следующем запуске" : "Да, мимо VPN"; primary: true; clicked => { root.exclude(); } }
-            if root.running: Btn { text: "Перезапустить сейчас"; clicked => { root.asked = true; } }
+            if root.running: Btn { text: "Закрыть игру сейчас"; clicked => { root.asked = true; } }
             HorizontalLayout {
                 spacing: 8px;
                 Btn { horizontal-stretch: 1; text: "Нет"; clicked => { root.no(); } }

@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { App, GameItem } from "model.slint";
-import { Avatar, Btn, Card, IconBtn, Label, Note, PageHeader, PageTitle, Press, SearchField, SectionTitle, Toggle } from "widgets.slint";
+import { Avatar, Btn, Card, IconBtn, Label, Note, PageHeader, PageTitle, Press, SearchField, SectionTitle, ServiceCard, Toggle } from "widgets.slint";
 
 component GameRow inherits Press {
     in property <GameItem> game;
@@ -45,12 +45,17 @@ component GameRow inherits Press {
                 text: game.status;
                 color: game.pending || game.direct ? Theme.direct : Theme.muted;
             }
+            if game.questions > 0: Note {
+                text: "Нужен ваш ответ, программ: " + game.questions;
+                color: Theme.direct;
+                font-weight: 600;
+            }
         }
         if game.pending: VerticalLayout {
             alignment: center;
             Btn {
-                text: "Перезапустить";
-                clicked => { App.ask-restart-name = game.name; App.ask-restart-id = game.id; }
+                text: "Закрыть игру";
+                clicked => { App.ask-close-name = game.name; App.ask-close-id = game.id; }
             }
         }
         VerticalLayout {
@@ -76,11 +81,18 @@ component GameList inherits VerticalLayout {
         Btn {
             text: "Добавить exe";
             primary: true;
+            enabled: App.ready;
             clicked => { App.add-exe(); }
         }
     }
 
-    ScrollView {
+    if !App.ready: VerticalLayout {
+        vertical-stretch: 1;
+        alignment: start;
+        padding: 20px;
+        ServiceCard { note: "Список игр сохранён и появится, когда служба запустится."; }
+    }
+    if App.ready: ScrollView {
         vertical-stretch: 1;
 
         VerticalLayout {
@@ -115,13 +127,14 @@ component GameList inherits VerticalLayout {
                 }
 
                 Btn {
-                    text: "Обновить";
+                    text: App.scanning ? "Ищем…" : "Обновить";
+                    enabled: !App.scanning;
                     clicked => { App.rescan(); }
                 }
             }
 
             if App.found.length == 0: Note {
-                text: "Новых игр в Steam и Epic Games не найдено.";
+                text: App.search == "" ? "Новых игр в Steam и Epic Games не найдено." : "Среди найденных игр такой нет.";
             }
             for f in App.found: Card {
                 HorizontalLayout {
@@ -197,9 +210,9 @@ component GameDetails inherits VerticalLayout {
             if App.open-game.pending: HorizontalLayout {
                 alignment: start;
                 Btn {
-                    text: "Перезапустить игру";
+                    text: "Закрыть игру";
                     primary: true;
-                    clicked => { App.ask-restart-name = App.open-game.name; App.ask-restart-id = App.open-game.id; }
+                    clicked => { App.ask-close-name = App.open-game.name; App.ask-close-id = App.open-game.id; }
                 }
             }
 

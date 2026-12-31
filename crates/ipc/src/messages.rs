@@ -3,7 +3,7 @@ use vpn_core::games::InstalledGame;
 use vpn_core::rules::ExclusionGroup;
 
 /// Bumped on every incompatible change; both sides must match.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisconnectMode {
@@ -111,6 +111,10 @@ pub enum ServerMsg {
     /// The offer was answered, handled elsewhere or is out of date.
     OfferClosed {
         offer: u64,
+    },
+    /// Answer to `RescanLibrary`: how many games were not known before.
+    Rescanned {
+        new: u32,
     },
     /// Result of a user action that failed.
     Error {

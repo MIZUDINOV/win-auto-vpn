@@ -33,6 +33,8 @@ const RECONCILE_EVERY: Duration = Duration::from_secs(30);
 const UNUSED_LIMIT: Duration = Duration::from_secs(30);
 /// How often traffic totals are written to the log.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
+/// How often to look for games installed while the service runs.
+const SCAN_EVERY: Duration = Duration::from_secs(120);
 
 struct Attempt {
     task: JoinHandle<io::Result<Active>>,
@@ -69,6 +71,10 @@ pub struct App {
     last_totals: [u64; 4],
     last_datagrams: u64,
     last_report: Instant,
+    /// Clients have been told a speed that is not zero.
+    traffic_shown: bool,
+    last_scan: Instant,
+    scan: Option<JoinHandle<Vec<games::InstalledGame>>>,
     /// Set while connecting at boot or after a failure of the adapter, until
     /// it works or the user steps in.
     retry_at: Option<Instant>,
@@ -210,6 +216,9 @@ impl App {
             last_totals: [0; 4],
             last_datagrams: 0,
             last_report: Instant::now(),
+            traffic_shown: false,
+            last_scan: Instant::now(),
+            scan: None,
             retry_at: connect_now.then(Instant::now),
         }
     }
@@ -346,6 +355,7 @@ impl App {
             self.broadcast(ServerMsg::Offer(offer));
         }
         self.close_offers(closed);
+        self.find_new_games().await;
         let new = self.games.track(&lock(&self.table), &self.config.groups);
         if new {
             let running = lock(&self.table)
@@ -422,6 +432,10 @@ impl App {
             self.report_traffic();
         }
         let (Vpn::On { active, .. } | Vpn::Games(active)) = &self.vpn else {
+            // Otherwise the last speed would stay on the screen.
+            if std::mem::take(&mut self.traffic_shown) {
+                self.broadcast(ServerMsg::Traffic(Traffic::default()));
+            }
             return;
         };
         let s = active.engine.stats();
@@ -448,6 +462,7 @@ impl App {
                 *stalled = stalled.saturating_add(1);
             }
         }
+        self.traffic_shown = rate != [0; 4];
         self.broadcast(ServerMsg::Traffic(Traffic {
             tunnel_down: rate[0],
             tunnel_up: rate[1],
@@ -554,10 +569,53 @@ impl App {
         }
     }
 
-    async fn rescan(&mut self) {
-        if let Ok(found) = tokio::task::spawn_blocking(library::scan).await {
-            self.games.library = found;
-            lock(&self.table).set_policy(policy(&self.config.groups, &self.games.library));
+    /// Reads the libraries anew. Returns how many games were not known before.
+    async fn rescan(&mut self) -> Result<usize, String> {
+        let found = tokio::task::spawn_blocking(library::scan)
+            .await
+            .map_err(|e| format!("Не удалось прочитать библиотеки игр: {e}"))?;
+        self.last_scan = Instant::now();
+        // Started earlier, so it knows less.
+        self.scan = None;
+        let new = self.games.unknown(&found).len();
+        self.set_library(found);
+        Ok(new)
+    }
+
+    /// Notices games installed while the service runs. The files are read
+    /// aside, so nothing waits for a slow disk.
+    async fn find_new_games(&mut self) {
+        if let Some(scan) = self.scan.take_if(|s| s.is_finished()) {
+            let found = scan.await.unwrap_or_default();
+            self.add_installed(&found);
+        } else if self.scan.is_none() && self.last_scan.elapsed() >= SCAN_EVERY {
+            self.last_scan = Instant::now();
+            self.scan = Some(tokio::task::spawn_blocking(library::scan));
+        }
+    }
+
+    /// Only adds games. A manifest may be unreadable for a moment, for example
+    /// during an update, and its game must not vanish because of that.
+    fn add_installed(&mut self, found: &[games::InstalledGame]) {
+        let new = self.games.unknown(found);
+        if new.is_empty() {
+            return;
+        }
+        for g in &new {
+            tracing::info!("new game {:?} ({:?}): {}", g.name, g.store, g.dir);
+        }
+        let mut library = self.games.library.clone();
+        library.extend(new);
+        library.sort_by_key(|g| g.name.to_lowercase());
+        self.set_library(library);
+    }
+
+    fn set_library(&mut self, library: Vec<games::InstalledGame>) {
+        self.games.library = library;
+        lock(&self.table).set_policy(policy(&self.config.groups, &self.games.library));
+        // A new game may be running already.
+        if matches!(self.vpn, Vpn::On { .. }) {
+            self.offer_running_games();
         }
     }
 
@@ -572,7 +630,15 @@ impl App {
             }
             Request::Command(msg, reply) => {
                 tracing::info!("command: {msg:?}");
-                if let Err(text) = self.command(msg).await {
+                let result = if matches!(msg, ClientMsg::RescanLibrary) {
+                    self.rescan().await.map(|new| {
+                        let new = u32::try_from(new).unwrap_or(u32::MAX);
+                        let _ = reply.try_send(ServerMsg::Rescanned { new });
+                    })
+                } else {
+                    self.command(msg).await
+                };
+                if let Err(text) = result {
                     tracing::warn!("command refused: {text}");
                     // A client that ignores its errors must not block us.
                     let _ = reply.try_send(ServerMsg::Error { text });
@@ -690,10 +756,7 @@ impl App {
                 self.games.allow_asking(&path);
                 self.save()
             }
-            ClientMsg::RescanLibrary => {
-                self.rescan().await;
-                Ok(())
-            }
+            ClientMsg::RescanLibrary => self.rescan().await.map(drop),
             ClientMsg::SetSettings(s) => {
                 if s.allow_lan != self.config.settings.allow_lan {
                     self.require_off("Сначала отключите VPN, затем измените доступ к сети")?;
@@ -1293,6 +1356,73 @@ Endpoint = 192.0.2.1:51820
             Ok(ServerMsg::OfferClosed { offer }) if *offer == id
         ));
         assert!(app.games.open_offers().is_empty());
+        remove_dir(&app);
+    }
+
+    #[tokio::test]
+    async fn a_scan_in_the_background_only_adds_games() {
+        let mut app = app("scan", Config::default());
+        with_library_game(&mut app, r"D:\Steam\common\Race");
+        let game = |name: &str, dir: &str| games::InstalledGame {
+            store: games::Store::Epic,
+            name: name.into(),
+            dir: dir.into(),
+        };
+        // The known game is missing, as if its manifest could not be read.
+        app.scan = Some(tokio::spawn(std::future::ready(vec![game(
+            "Arena",
+            r"D:\Epic\Arena",
+        )])));
+        for _ in 0..100 {
+            app.on_tick().await;
+            if app.scan.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let names = |app: &App| -> Vec<String> {
+            let library = app.state().library;
+            library.into_iter().map(|g| g.name).collect()
+        };
+        assert_eq!(names(&app), ["Arena", "Game"]);
+        // The same folder written differently is not a new game.
+        app.add_installed(&[game("Race", r"d:\steam\COMMON\race")]);
+        assert_eq!(names(&app), ["Arena", "Game"]);
+        remove_dir(&app);
+    }
+
+    #[tokio::test]
+    async fn a_requested_scan_is_answered() {
+        let mut app = app("rescan", Config::default());
+        let (replies, mut answers) = mpsc::channel(4);
+        // The second scan cannot find anything that the first one did not.
+        for _ in 0..2 {
+            let request = Request::Command(ClientMsg::RescanLibrary, replies.clone());
+            app.on_request(request).await;
+        }
+        assert!(matches!(
+            answers.try_recv(),
+            Ok(ServerMsg::Rescanned { .. })
+        ));
+        assert!(matches!(
+            answers.try_recv(),
+            Ok(ServerMsg::Rescanned { new: 0 })
+        ));
+        remove_dir(&app);
+    }
+
+    #[tokio::test]
+    async fn the_speed_returns_to_zero_once() {
+        let mut app = app("speed", Config::default());
+        let mut events = app.events.subscribe();
+        app.traffic_shown = true;
+        app.on_tick().await;
+        app.on_tick().await;
+        assert!(matches!(
+            events.try_recv().as_deref(),
+            Ok(ServerMsg::Traffic(t)) if *t == Traffic::default()
+        ));
+        assert!(events.try_recv().is_err());
         remove_dir(&app);
     }
 }

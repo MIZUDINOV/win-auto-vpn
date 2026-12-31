@@ -135,17 +135,19 @@ export component HomePage inherits VerticalLayout {
                 horizontal-stretch: 1;
                 alignment: center;
                 spacing: 2px;
-                Label { text: App.game-count == 0 ? "Игр в исключениях нет" : "Игр в исключениях: " + App.game-count; }
+                Label { text: !App.ready ? "Игры в исключениях" : App.game-count == 0 ? "Игр в исключениях нет" : "Игр в исключениях: " + App.game-count; }
                 Note {
-                    text: App.pending-count > 0 ? "Ждут перезапуска: " + App.pending-count
+                    text: !App.ready ? "Список появится, когда служба запустится"
+                        : App.pending-count > 0 ? "Ждут перезапуска: " + App.pending-count
+                        : App.question-count > 0 ? "Ждут вашего ответа: " + App.question-count
                         : App.game-count == 0 ? "Добавьте игру, и она пойдёт мимо VPN"
                         : "Они подключаются напрямую, без VPN";
-                    color: App.pending-count > 0 ? Theme.direct : Theme.muted;
+                    color: App.attention-count > 0 ? Theme.direct : Theme.muted;
                 }
             }
             VerticalLayout {
                 alignment: center;
-                Btn { text: App.game-count == 0 ? "Добавить" : "Открыть"; clicked => { App.open-id = ""; App.page = 1; } }
+                Btn { text: App.ready && App.game-count == 0 ? "Добавить" : "Открыть"; clicked => { App.open-id = ""; App.page = 1; } }
             }
         }
     }

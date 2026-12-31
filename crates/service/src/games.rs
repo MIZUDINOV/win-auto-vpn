@@ -69,6 +69,20 @@ impl Games {
         })
     }
 
+    /// The games of `found` that are not in the library yet.
+    pub fn unknown(&self, found: &[InstalledGame]) -> Vec<InstalledGame> {
+        let known: HashSet<String> = self
+            .library
+            .iter()
+            .map(|g| paths::normalize(&g.dir))
+            .collect();
+        found
+            .iter()
+            .filter(|g| !known.contains(&paths::normalize(&g.dir)))
+            .cloned()
+            .collect()
+    }
+
     /// Offer for a running program, if it belongs to an unknown game.
     pub fn offer(
         &mut self,

@@ -8,16 +8,19 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SEE_MASK_NOASYNC,
     SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHQueryUserNotificationState, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SPI_GETWORKAREA, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowLongPtrW,
-    SystemParametersInfoW, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SPI_GETWORKAREA, SW_HIDE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowLongPtrW, SystemParametersInfoW, WM_CLOSE,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -30,6 +33,39 @@ pub fn single_instance() -> Option<SingleInstance> {
     unsafe {
         let handle = CreateMutexW(None, false, w!("Local\\VpnUiSingleInstance")).ok()?;
         (GetLastError() != ERROR_ALREADY_EXISTS).then_some(SingleInstance(handle))
+    }
+}
+
+/// Both copies of the program open the same event by this name.
+fn second_start_event() -> windows::core::Result<HANDLE> {
+    // SAFETY: the name is a valid constant string and no attributes are passed.
+    unsafe { CreateEventW(None, false, false, w!("Local\\VpnUiSecondStart")) }
+}
+
+/// Calls `act`, on a thread of its own, whenever the program is started again.
+pub fn on_second_start(act: impl Fn() + Send + 'static) -> std::io::Result<()> {
+    let event = second_start_event()?.0 as usize;
+    std::thread::Builder::new()
+        .name("second start".into())
+        .spawn(move || {
+            // SAFETY: the handle is never closed, so it stays valid.
+            while unsafe { WaitForSingleObject(HANDLE(event as _), INFINITE) } == WAIT_OBJECT_0 {
+                act();
+            }
+        })?;
+    Ok(())
+}
+
+/// Asks the copy that already runs to show its window.
+pub fn show_first_instance() {
+    if let Ok(event) = second_start_event() {
+        // SAFETY: the handle was opened just now and is closed once.
+        unsafe {
+            // Only a program the user has just started may pass this right on.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+        }
     }
 }
 

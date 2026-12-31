@@ -226,7 +226,10 @@ fn publish(inner: &Inner, sink: &Sink) {
 impl Backend for Demo {
     fn send(&self, msg: ClientMsg) {
         match msg {
-            ClientMsg::Hello { .. } | ClientMsg::RescanLibrary => {}
+            ClientMsg::Hello { .. } => {}
+            ClientMsg::RescanLibrary => {
+                (self.sink)(BackendEvent::Msg(ServerMsg::Rescanned { new: 0 }));
+            }
             ClientMsg::Connect => {
                 let mut i = self.inner.borrow_mut();
                 if i.state.profile.is_none() {

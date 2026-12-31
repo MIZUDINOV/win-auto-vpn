@@ -1,0 +1,35 @@
+import { Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Btn, Note } from "widgets.slint";
+
+// Tells about the VPN while the main window is out of sight.
+export component NoticeWindow inherits Window {
+    public function set-dark(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    in property <string> headline;
+    in property <string> body;
+    in property <color> tint;
+    callback open();
+    callback dismiss();
+
+    title: "VPN: уведомление";
+    no-frame: true;
+    always-on-top: true;
+    background: Theme.bg;
+    width: 380px;
+    height: layout.preferred-height;
+    default-font-family: "Segoe UI";
+
+    Rectangle { border-width: 1px; border-color: Theme.line; }
+    Rectangle { x: 0; width: 4px; background: root.tint; }
+    layout := VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        Text { text: root.headline; color: Theme.text; font-size: 15px; font-weight: 600; wrap: word-wrap; }
+        Note { text: root.body; font-size: 13px; }
+        HorizontalLayout {
+            spacing: 8px;
+            Btn { horizontal-stretch: 1; text: "Открыть VPN"; primary: true; clicked => { root.open(); } }
+            Btn { horizontal-stretch: 1; text: "Понятно"; clicked => { root.dismiss(); } }
+        }
+    }
+}

@@ -6,8 +6,9 @@ import { HomePage } from "home.slint";
 import { GamesPage } from "games.slint";
 import { SettingsPage } from "settings.slint";
 import { OfferWindow } from "offer.slint";
+import { NoticeWindow } from "notice.slint";
 
-export { App, Phase, ThemeMode, GameItem, MemberItem, FoundItem, Theme, OfferWindow }
+export { App, Phase, ThemeMode, GameItem, MemberItem, FoundItem, Theme, OfferWindow, NoticeWindow }
 
 component RailTab inherits Press {
     in property <string> text;
@@ -17,7 +18,7 @@ component RailTab inherits Press {
     property <bool> current: App.page == index;
 
     accessible-role: tab;
-    label: badge > 0 ? text + ", ждут перезапуска: " + badge : text;
+    label: badge > 0 ? text + ", требуют внимания: " + badge : text;
     height: 64px;
     border-radius: 12px;
     clicked => { App.page = root.index; }
@@ -163,27 +164,36 @@ component DemoMenu inherits Rectangle {
 component Dialog inherits Rectangle {
     in property <string> title;
     in property <string> body;
+    callback cancel();
     background: #000000b0;
     // Keeps clicks away from the page underneath.
     TouchArea { }
-    VerticalLayout {
-        alignment: center;
-        padding: 20px;
-        HorizontalLayout {
+    init => { keys.focus(); }
+    // Also gets the keys that the focused button does not use.
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.cancel(); return accept; }
+            reject
+        }
+        VerticalLayout {
             alignment: center;
-            Rectangle {
-                width: min(420px, root.width - 40px);
-                background: Theme.bg;
-                border-radius: 14px;
-                drop-shadow-blur: 32px;
-                drop-shadow-offset-y: 8px;
-                drop-shadow-color: #00000080;
-                VerticalLayout {
-                padding: 20px;
-                spacing: 14px;
-                Text { text: root.title; color: Theme.text; font-size: 18px; font-weight: 600; wrap: word-wrap; }
-                Note { text: root.body; font-size: 13px; }
-                @children
+            padding: 20px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: min(420px, root.width - 40px);
+                    background: Theme.bg;
+                    border-radius: 14px;
+                    drop-shadow-blur: 32px;
+                    drop-shadow-offset-y: 8px;
+                    drop-shadow-color: #00000080;
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 14px;
+                        Text { text: root.title; color: Theme.text; font-size: 18px; font-weight: 600; wrap: word-wrap; }
+                        Note { text: root.body; font-size: 13px; }
+                        @children
+                    }
                 }
             }
         }
@@ -219,7 +229,7 @@ export component MainWindow inherits Window {
                     padding-right: 4px;
                     spacing: 8px;
                     RailTab { text: "Главная"; index: 0; icon: @image-url("icons/shield.svg"); }
-                    RailTab { text: "Игры"; index: 1; icon: @image-url("icons/gamepad.svg"); badge: App.pending-count; }
+                    RailTab { text: "Игры"; index: 1; icon: @image-url("icons/gamepad.svg"); badge: App.attention-count; }
                     Rectangle { vertical-stretch: 1; }
                     HorizontalLayout {
                         alignment: center;
@@ -275,6 +285,7 @@ export component MainWindow inherits Window {
     if App.demo && App.demo-open: DemoMenu { }
     if App.ask-disconnect: Dialog {
         title: "Игра подключена напрямую";
+        cancel => { App.ask-disconnect = false; }
         body: "Если отключить VPN сейчас, соединение игры, скорее всего, оборвётся.";
         VerticalLayout {
             spacing: 8px;
@@ -285,6 +296,7 @@ export component MainWindow inherits Window {
     }
     if App.ask-connect: Dialog {
         title: "Игра из исключений запущена";
+        cancel => { App.ask-connect = false; }
         body: "При включении VPN её соединение, скорее всего, оборвётся. За выход из матча бывает штраф.";
         HorizontalLayout {
             spacing: 8px;
@@ -292,13 +304,24 @@ export component MainWindow inherits Window {
             Btn { horizontal-stretch: 1; text: "Включить VPN"; danger: true; clicked => { App.ask-connect = false; App.connect-anyway(); } }
         }
     }
-    if App.ask-restart-id != "": Dialog {
-        title: "Закрыть «" + App.ask-restart-name + "»?";
+    if App.ask-remove-profile: Dialog {
+        title: "Удалить профиль «" + App.profile-name + "»?";
+        body: (Status.locked ? "VPN отключится, соединения оборвутся. " : "") + "Ключ будет стёрт с этого компьютера. Чтобы подключиться снова, понадобится файл .conf.";
+        cancel => { App.ask-remove-profile = false; }
+        HorizontalLayout {
+            spacing: 8px;
+            Btn { horizontal-stretch: 1; text: "Отмена"; clicked => { App.ask-remove-profile = false; } }
+            Btn { horizontal-stretch: 1; text: "Удалить"; danger: true; clicked => { App.ask-remove-profile = false; App.remove-profile(); } }
+        }
+    }
+    if App.ask-close-id != "": Dialog {
+        title: "Закрыть «" + App.ask-close-name + "»?";
+        cancel => { App.ask-close-id = ""; }
         body: "Несохранённый прогресс может пропасть, а за выход из матча бывает штраф. После закрытия запустите игру снова.";
         HorizontalLayout {
             spacing: 8px;
-            Btn { horizontal-stretch: 1; text: "Отмена"; clicked => { App.ask-restart-id = ""; } }
-            Btn { horizontal-stretch: 1; text: "Закрыть игру"; danger: true; clicked => { App.restart(App.ask-restart-id); App.ask-restart-id = ""; } }
+            Btn { horizontal-stretch: 1; text: "Отмена"; clicked => { App.ask-close-id = ""; } }
+            Btn { horizontal-stretch: 1; text: "Закрыть игру"; danger: true; clicked => { App.close-game(App.ask-close-id); App.ask-close-id = ""; } }
         }
     }
 }

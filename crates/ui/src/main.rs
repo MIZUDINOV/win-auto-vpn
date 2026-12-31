@@ -2,6 +2,7 @@
 //! code; everything goes through the service.
 #![windows_subsystem = "windows"]
 
+mod alerts;
 mod backend;
 mod client;
 mod controller;
@@ -24,7 +25,7 @@ use controller::Controller;
 slint::include_modules!();
 
 thread_local! {
-    /// Set while the offer popup is being created and shown.
+    /// Set while a popup is being created and shown.
     static OPENING_POPUP: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -46,7 +47,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         match win::single_instance() {
             Some(i) => Some(i),
-            None => return Ok(()),
+            None => {
+                // Started by hand, so the user wants to see the window.
+                if !has("--minimized") {
+                    win::show_first_instance();
+                }
+                return Ok(());
+            }
         }
     };
 
@@ -97,6 +104,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let weak = window.as_weak();
     let _controller = Controller::start(window, backend, tray);
+    if !demo {
+        win::on_second_start(|| controller::post(|c| c.open_window()))?;
+    }
     // `--demo --scene=3` opens a particular situation, for screenshots.
     if demo
         && let Some(n) = args.iter().find_map(|a| a.strip_prefix("--scene="))

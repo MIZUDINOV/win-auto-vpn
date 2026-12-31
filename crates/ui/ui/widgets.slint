@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { App, Phase, Status } from "model.slint";
 
 export component Label inherits Text {
     color: Theme.text;
@@ -103,6 +104,7 @@ export component IconBtn inherits Press {
 
 export component Toggle inherits Rectangle {
     in property <bool> checked;
+    in property <bool> enabled: true;
     in property <string> label;
     // The owner decides whether the new value is accepted.
     callback toggled(bool);
@@ -113,13 +115,15 @@ export component Toggle inherits Rectangle {
     border-width: scope.has-focus ? 2px : 0px;
     border-color: Theme.text;
     background: checked ? Theme.accent : Theme.raised;
+    opacity: root.enabled ? 1 : 0.45;
     animate background { duration: 150ms; }
 
     accessible-role: switch;
     accessible-label: root.label;
     accessible-checkable: true;
     accessible-checked: root.checked;
-    accessible-action-default => { root.toggled(!root.checked); }
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.toggled(!root.checked); } }
 
     Rectangle {
         width: 18px;
@@ -131,10 +135,12 @@ export component Toggle inherits Rectangle {
         animate x { duration: 150ms; easing: ease-out; }
     }
     TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.toggled(!root.checked); }
     }
     scope := FocusScope {
+        enabled: root.enabled;
         focus-on-click: false;
         key-pressed(e) => {
             if (e.text == " " || e.text == Key.Return) { root.toggled(!root.checked); return accept; }
@@ -278,6 +284,7 @@ export component SettingRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> note;
     in property <bool> checked;
+    in property <bool> enabled: true;
     callback toggled(bool);
     spacing: 12px;
     VerticalLayout {
@@ -291,7 +298,32 @@ export component SettingRow inherits HorizontalLayout {
         Toggle {
             label: root.title;
             checked: root.checked;
+            enabled: root.enabled;
             toggled(v) => { root.toggled(v); }
+        }
+    }
+}
+
+// Takes the place of everything that only the service knows. An empty list
+// would look as if the data were lost.
+export component ServiceCard inherits Card {
+    in property <string> note;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        VerticalLayout {
+            spacing: 2px;
+            Label { text: Status.headline; }
+            Note { text: App.phase == Phase.starting ? Status.details : App.service-note != "" ? App.service-note : root.note; }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Btn {
+                text: "Запустить службу";
+                primary: true;
+                enabled: App.phase != Phase.starting;
+                clicked => { App.start-service(); }
+            }
         }
     }
 }

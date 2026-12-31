@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::{Color as WinColor, WindowExtWindows};
@@ -15,18 +15,40 @@ use vpn_core::games::Store;
 use vpn_core::{ExeRule, Matcher, Role, wgconf};
 use vpn_ipc::*;
 
+use crate::alerts::{Alert, Alerts};
 use crate::backend::{Backend, BackendEvent};
 use crate::icons::{self, Icons};
 use crate::offers::Offers;
 use crate::tray::{Tint, Tray, TrayAction};
 use crate::{
-    App, FoundItem, GameItem, MainWindow, MemberItem, OfferWindow, Phase, ThemeMode, prefs, win,
+    App, FoundItem, GameItem, MainWindow, MemberItem, NoticeWindow, OfferWindow, Phase, ThemeMode,
+    prefs, win,
 };
 
 /// Gap between the popup and the screen edge, in logical pixels.
-const OFFER_MARGIN: f32 = 16.0;
+const POPUP_MARGIN: f32 = 16.0;
 /// Icons shown on the first page.
 const HOME_GAMES: usize = 4;
+/// Time for a game to close by itself before the user is told that it has not.
+const CLOSE_LIMIT: Duration = Duration::from_secs(10);
+/// How long a popup without a lasting problem stays.
+const NOTICE_TIME: Duration = Duration::from_secs(12);
+
+/// Text for a popup.
+#[derive(Clone)]
+struct Notice {
+    title: String,
+    body: String,
+    tint: Tint,
+    /// Stays until the problem is over or the user closes it.
+    lasting: bool,
+}
+
+/// A game that has been asked to close.
+struct Closing {
+    pids: Vec<u32>,
+    since: Instant,
+}
 
 /// How the last attempt to start the service went.
 #[derive(Default)]
@@ -65,6 +87,12 @@ pub struct Controller {
     /// The button was pressed while the service was not running.
     connect_after_start: Cell<bool>,
     offers: RefCell<Offers>,
+    alerts: RefCell<Alerts>,
+    /// Waits for the end of a full-screen game.
+    next_notice: RefCell<Option<Notice>>,
+    notice_window: RefCell<Option<NoticeWindow>>,
+    notice_timer: Timer,
+    closing: RefCell<Option<Closing>>,
     toast_timer: Timer,
     tick: Timer,
 }
@@ -101,6 +129,11 @@ impl Controller {
             }),
             connect_after_start: Cell::default(),
             offers: RefCell::default(),
+            alerts: RefCell::default(),
+            next_notice: RefCell::default(),
+            notice_window: RefCell::default(),
+            notice_timer: Timer::default(),
+            closing: RefCell::default(),
             toast_timer: Timer::default(),
             tick: Timer::default(),
         });
@@ -120,6 +153,9 @@ impl Controller {
             .start(TimerMode::Repeated, Duration::from_secs(1), move || {
                 if let Some(c) = weak.upgrade() {
                     c.render_uptime();
+                    c.check_closing();
+                    c.check_alerts();
+                    c.pump_notices();
                     c.pump_offers();
                 }
             });
@@ -138,7 +174,9 @@ impl Controller {
                 self.offers.borrow_mut().clear();
                 self.hide_offer();
                 self.render_traffic(Traffic::default());
+                self.app().set_scanning(false);
                 self.render();
+                self.check_alerts();
             }
             BackendEvent::Starting => {
                 *self.launch.borrow_mut() = Launch::Running;
@@ -157,6 +195,7 @@ impl Controller {
                 *self.state.borrow_mut() = Some(*s);
                 *self.launch.borrow_mut() = Launch::None;
                 self.render();
+                self.check_alerts();
                 if self.connect_after_start.take()
                     && matches!(toggle(self.state.borrow().as_ref()), Toggle::Connect { .. })
                 {
@@ -175,7 +214,17 @@ impl Controller {
                     self.hide_offer();
                 }
             }
-            BackendEvent::Msg(ServerMsg::Error { text }) => self.toast(&text),
+            BackendEvent::Msg(ServerMsg::Rescanned { new }) => {
+                self.app().set_scanning(false);
+                self.toast(&match new {
+                    0 => "Новых игр не найдено".into(),
+                    n => format!("Найдено новых игр: {n}"),
+                });
+            }
+            BackendEvent::Msg(ServerMsg::Error { text }) => {
+                self.app().set_scanning(false);
+                self.tell(&text);
+            }
         }
     }
 
@@ -189,10 +238,15 @@ impl Controller {
         }
     }
 
-    fn open_window(&self) {
+    pub fn open_window(&self) {
         let _ = self.window.show();
         self.window.window().set_minimized(false);
+        // It may be open already but lie under other windows.
+        self.window.window().with_winit_window(|w| w.focus_window());
         self.paint_title_bar();
+        // The window tells the same.
+        self.next_notice.take();
+        self.hide_notice();
     }
 
     fn apply_theme(&self, theme: ThemeMode) {
@@ -250,6 +304,7 @@ impl Controller {
         }
         let app = self.app();
         on!(app, on_toggle_connection, |c| c.toggle_connection());
+        on!(app, on_start_service, |c| c.start_service());
         on!(app, on_disconnect, |c, after| c.send(
             ClientMsg::Disconnect {
                 mode: if after {
@@ -265,7 +320,10 @@ impl Controller {
         on!(app, on_add_exe, |c| c.add_exe());
         on!(app, on_add_found, |c, dir| c
             .send(ClientMsg::AddLibraryGame { dir: dir.into() }));
-        on!(app, on_rescan, |c| c.send(ClientMsg::RescanLibrary));
+        on!(app, on_rescan, |c| {
+            c.app().set_scanning(true);
+            c.send(ClientMsg::RescanLibrary)
+        });
         on!(app, on_set_enabled, |c, id, enabled| {
             c.send(ClientMsg::SetGroupEnabled {
                 id: id.into(),
@@ -293,7 +351,7 @@ impl Controller {
                 path: path.into(),
             })
         });
-        on!(app, on_restart, |c, id| c.close_group(&id));
+        on!(app, on_close_game, |c, id| c.close_group(&id));
         on!(app, on_unignore, |c, path| c
             .send(ClientMsg::Unignore { path: path.into() }));
         on!(app, on_set_settings, |c, allow_lan, connect_on_boot| {
@@ -345,13 +403,13 @@ impl Controller {
     fn toggle_connection(&self) {
         let action = toggle(self.state.borrow().as_ref());
         tracing::info!("button: {action:?}");
+        self.alerts.borrow_mut().forget();
+        self.drop_lasting();
         match action {
             Toggle::Nothing => {}
             Toggle::StartService => {
-                if !matches!(*self.launch.borrow(), Launch::Running) {
-                    self.connect_after_start.set(true);
-                    self.backend.start_service();
-                }
+                self.connect_after_start.set(true);
+                self.start_service();
             }
             Toggle::Connect { ask: true } => {
                 self.app().set_ask_connect(true);
@@ -365,6 +423,13 @@ impl Controller {
             Toggle::Disconnect { ask: false } => self.send(ClientMsg::Disconnect {
                 mode: DisconnectMode::Now,
             }),
+        }
+    }
+
+    fn start_service(&self) {
+        let running = matches!(*self.launch.borrow(), Launch::Running);
+        if !running {
+            self.backend.start_service();
         }
     }
 
@@ -417,15 +482,162 @@ impl Controller {
             Some(g.pids.clone())
         });
         if let Some(pids) = pids {
-            self.backend.close_game(&pids);
+            self.close_game(pids);
+        }
+    }
+
+    fn close_game(&self, pids: Vec<u32>) {
+        self.backend.close_game(&pids);
+        let since = Instant::now();
+        *self.closing.borrow_mut() = Some(Closing { pids, since });
+    }
+
+    /// Tells about a game that was asked to close and still runs.
+    fn check_closing(&self) {
+        let late = |c: &mut Closing| c.since.elapsed() >= CLOSE_LIMIT;
+        let Some(closing) = self.closing.borrow_mut().take_if(late) else {
+            return;
+        };
+        let name = self
+            .state
+            .borrow()
+            .as_ref()
+            .and_then(|s| still_running(s, &closing.pids));
+        if let Some(name) = name {
+            self.tell(&format!(
+                "«{name}» ещё работает. Закройте игру сами: она может ждать вашего ответа или быть запущена от администратора."
+            ));
+        }
+    }
+
+    // --- notices ---------------------------------------------------------
+
+    fn is_focused(&self) -> bool {
+        let focused = self.window.window().with_winit_window(|w| w.has_focus());
+        focused.unwrap_or(false)
+    }
+
+    /// Shows a message where the user will see it.
+    fn tell(&self, text: &str) {
+        if self.is_focused() {
+            return self.toast(text);
+        }
+        tracing::warn!("message shown: {text}");
+        *self.next_notice.borrow_mut() = Some(Notice {
+            title: "VPN".into(),
+            body: text.into(),
+            tint: Tint::Busy,
+            lasting: false,
+        });
+    }
+
+    fn check_alerts(&self) {
+        let phase = self.app().get_phase();
+        let alert = self.alerts.borrow_mut().update(phase, Instant::now());
+        let Some(alert) = alert else {
+            // Nothing is wrong now, so an old problem is over.
+            let calm = matches!(
+                phase,
+                Phase::On | Phase::Off | Phase::NoProfile | Phase::NoTunnel | Phase::Waiting
+            );
+            if calm {
+                self.drop_lasting();
+            }
+            return;
+        };
+        tracing::info!("alert: {alert:?}");
+        let unseen = self
+            .next_notice
+            .borrow()
+            .as_ref()
+            .is_some_and(|n| n.lasting);
+        self.drop_lasting();
+        // The window itself shows it, or the trouble has passed unnoticed.
+        if self.is_focused() || (alert == Alert::Restored && unseen) {
+            return;
+        }
+        *self.next_notice.borrow_mut() = Some(notice(alert));
+    }
+
+    fn drop_lasting(&self) {
+        self.next_notice.borrow_mut().take_if(|n| n.lasting);
+        let shown = self.notice_window.borrow().is_some();
+        // The timer runs exactly while a passing notice is shown.
+        if shown && !self.notice_timer.running() {
+            self.hide_notice();
+        }
+    }
+
+    /// Shows the waiting notice, unless a full-screen program is running.
+    fn pump_notices(self: &Rc<Self>) {
+        if self.next_notice.borrow().is_none() || win::is_full_screen() {
+            return;
+        }
+        let Some(notice) = self.next_notice.take() else {
+            return;
+        };
+        self.hide_notice();
+        match crate::as_popup(|| self.open_notice(&notice)) {
+            Ok(w) => *self.notice_window.borrow_mut() = Some(w),
+            Err(e) => return tracing::error!("cannot show a notice: {e}"),
+        }
+        if !notice.lasting {
+            let weak = Rc::downgrade(self);
+            self.notice_timer
+                .start(TimerMode::SingleShot, NOTICE_TIME, move || {
+                    if let Some(c) = weak.upgrade() {
+                        c.hide_notice();
+                    }
+                });
+        }
+    }
+
+    fn open_notice(self: &Rc<Self>, notice: &Notice) -> Result<NoticeWindow, slint::PlatformError> {
+        let w = NoticeWindow::new()?;
+        let theme = self.window.global::<crate::Theme>();
+        w.invoke_set_dark(theme.get_dark());
+        w.set_headline(notice.title.as_str().into());
+        w.set_body(notice.body.as_str().into());
+        w.set_tint(match notice.tint {
+            Tint::On => theme.get_tunnel(),
+            Tint::Error => theme.get_danger(),
+            Tint::Off | Tint::Busy => theme.get_direct(),
+        });
+        let weak = Rc::downgrade(self);
+        w.on_open(move || {
+            if let Some(c) = weak.upgrade() {
+                c.open_window();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        w.on_dismiss(move || {
+            if let Some(c) = weak.upgrade() {
+                c.hide_notice();
+            }
+        });
+        // An offer may be in the corner already.
+        let below = self.offer_window.borrow().as_ref().map_or(0.0, |o| {
+            o.window().size().height as f32 + POPUP_MARGIN * o.window().scale_factor()
+        });
+        show_popup(&w, below)?;
+        Ok(w)
+    }
+
+    fn hide_notice(&self) {
+        self.notice_timer.stop();
+        if let Some(w) = self.notice_window.take() {
+            let _ = w.hide();
+            // This may run inside a callback of that very window.
+            Timer::single_shot(Duration::ZERO, move || drop(w));
         }
     }
 
     // --- offers ----------------------------------------------------------
 
-    /// Shows the next offer, unless a full-screen program is running.
+    /// Shows the next offer, unless a full-screen program or a notice is there.
     fn pump_offers(self: &Rc<Self>) {
-        let Some(offer) = self.offers.borrow_mut().next(win::is_full_screen) else {
+        let busy = || self.notice_window.borrow().is_some() || win::is_full_screen();
+        let Some(offer) = self.offers.borrow_mut().next(busy) else {
             return;
         };
         match crate::as_popup(|| self.open_offer(&offer)) {
@@ -460,11 +672,7 @@ impl Controller {
         w.on_no(reply(OfferAnswer::No, false));
         w.on_never(reply(OfferAnswer::Never, false));
 
-        w.show()?;
-        win::never_activate(w.window());
-        // Until the first event-loop turn the window reports a scale of 1.
-        place_offer(&w, win::primary_scale() / w.window().scale_factor());
-        place_offer_soon(&w);
+        show_popup(&w, 0.0)?;
         Ok(w)
     }
 
@@ -479,7 +687,7 @@ impl Controller {
             let running = !o.pids.is_empty();
             if w.get_running() != running {
                 w.set_running(running);
-                place_offer_soon(w);
+                place_popup_soon(w, 0.0);
             }
         }
     }
@@ -501,7 +709,7 @@ impl Controller {
                 answer,
             });
             if close {
-                self.backend.close_game(&o.pids);
+                self.close_game(o.pids);
             }
         }
     }
@@ -528,6 +736,7 @@ impl Controller {
             tracing::info!("screen: {phase:?}");
         }
         app.set_phase(phase);
+        app.set_ready(state.is_some());
         app.set_service_note(match &*self.launch.borrow() {
             Launch::Failed(text) => text.into(),
             _ => SharedString::default(),
@@ -546,14 +755,17 @@ impl Controller {
         if !s.groups.iter().any(|g| !g.pids.is_empty()) {
             app.set_ask_connect(false);
         }
-        let ask = app.get_ask_restart_id();
+        if s.profile.is_none() {
+            app.set_ask_remove_profile(false);
+        }
+        let ask = app.get_ask_close_id();
         if !ask.is_empty()
             && !s
                 .groups
                 .iter()
                 .any(|g| ask == g.group.id.as_str() && !g.pids.is_empty())
         {
-            app.set_ask_restart_id("".into());
+            app.set_ask_close_id("".into());
         }
 
         app.set_has_profile(s.profile.is_some());
@@ -582,7 +794,10 @@ impl Controller {
                 .map(item),
         ));
         app.set_game_count(count(s.groups.iter().filter(|g| g.group.enabled).count()));
-        app.set_pending_count(count(s.groups.iter().filter(|g| g.pending_restart).count()));
+        let games = |f: fn(&GroupView) -> bool| count(s.groups.iter().filter(|g| f(g)).count());
+        app.set_pending_count(games(|g| g.pending_restart));
+        app.set_question_count(games(|g| questions(g) > 0));
+        app.set_attention_count(games(|g| g.pending_restart || questions(g) > 0));
         let found = s.library.iter().filter(|g| hit(&g.name)).map(|g| {
             let (letter, tone) = icons::placeholder(&g.name);
             FoundItem {
@@ -645,7 +860,11 @@ impl Controller {
                 Phase::Reconnecting => (Tint::Busy, "восстановление связи", Some("Отключить")),
                 Phase::Disconnecting => (Tint::Busy, "отключение", None),
                 Phase::Waiting => (Tint::Off, "выключен, игра напрямую", Some("Подключить")),
-                Phase::Error => (Tint::Error, "ошибка", Some("Подключить")),
+                Phase::Error => (
+                    Tint::Error,
+                    "ошибка, трафик идёт без VPN",
+                    Some("Подключить"),
+                ),
                 Phase::NoService => (Tint::Error, "служба не запущена", Some("Подключить")),
                 Phase::Starting => (Tint::Busy, "запуск", None),
                 Phase::NoProfile => (Tint::Off, "выключен, нет профиля", Some("Подключить")),
@@ -666,26 +885,38 @@ fn window_theme(theme: ThemeMode) -> Option<WinTheme> {
     }
 }
 
+/// Shows a popup `below` pixels above its usual place, without taking the
+/// keyboard away from a game.
+fn show_popup<T: ComponentHandle + 'static>(w: &T, below: f32) -> Result<(), slint::PlatformError> {
+    w.show()?;
+    win::never_activate(w.window());
+    // Until the first event-loop turn the window reports a scale of 1.
+    let correction = win::primary_scale() / w.window().scale_factor();
+    place_popup(w.window(), correction, below);
+    place_popup_soon(w, below);
+    Ok(())
+}
+
 /// Places the popup once its new size is known.
-fn place_offer_soon(w: &OfferWindow) {
+fn place_popup_soon<T: ComponentHandle + 'static>(w: &T, below: f32) {
     let weak = w.as_weak();
     Timer::single_shot(Duration::from_millis(50), move || {
         if let Some(w) = weak.upgrade() {
-            place_offer(&w, 1.0);
+            place_popup(w.window(), 1.0, below);
         }
     });
 }
 
 /// Moves the popup to the bottom right corner. `correction` scales the size
 /// the window currently reports.
-fn place_offer(w: &OfferWindow, correction: f32) {
+fn place_popup(w: &slint::Window, correction: f32, below: f32) {
     if let Some((right, bottom)) = win::work_area_corner() {
-        let size = w.window().size();
-        let margin = OFFER_MARGIN * w.window().scale_factor();
-        let offset = |length: u32| ((length as f32 + margin) * correction) as i32;
-        w.window().set_position(PhysicalPosition::new(
-            right - offset(size.width),
-            bottom - offset(size.height),
+        let size = w.size();
+        let margin = POPUP_MARGIN * w.scale_factor();
+        let offset = |length: u32| (length as f32 + margin) * correction;
+        w.set_position(PhysicalPosition::new(
+            right - offset(size.width) as i32,
+            bottom - (offset(size.height) + below) as i32,
         ));
     }
 }
@@ -731,6 +962,57 @@ fn phase(state: Option<&AppState>, launch: &Launch) -> Phase {
     }
 }
 
+/// Related programs that wait for an answer. While the game is switched off,
+/// everything stays in the VPN anyway.
+fn questions(g: &GroupView) -> usize {
+    if g.group.enabled {
+        g.candidates.len()
+    } else {
+        0
+    }
+}
+
+/// Name of the game that one of these processes belongs to, if any still runs.
+fn still_running(state: &AppState, pids: &[u32]) -> Option<String> {
+    let running = |g: &&GroupView| g.pids.iter().any(|p| pids.contains(p));
+    state
+        .groups
+        .iter()
+        .find(running)
+        .map(|g| g.group.name.clone())
+}
+
+fn notice(alert: Alert) -> Notice {
+    let (title, body, tint) = match alert {
+        Alert::Exposed => (
+            "VPN перестал защищать",
+            "Соединение прервалось, трафик идёт без VPN.",
+            Tint::Error,
+        ),
+        Alert::Blocked => (
+            "Связь с VPN потеряна",
+            "Игры из исключений работают. Остальной трафик заблокирован, пока связь не вернётся.",
+            Tint::Busy,
+        ),
+        Alert::Failed => (
+            "Не удалось подключиться к VPN",
+            "Трафик идёт без VPN. Причина указана в окне программы.",
+            Tint::Error,
+        ),
+        Alert::Restored => (
+            "VPN снова работает",
+            "Трафик опять идёт через VPN.",
+            Tint::On,
+        ),
+    };
+    Notice {
+        title: title.into(),
+        body: body.into(),
+        tint,
+        lasting: alert != Alert::Restored,
+    }
+}
+
 fn game_item(g: &GroupView, icons: &Icons) -> GameItem {
     let status = if g.pending_restart && g.group.enabled {
         "Пойдёт напрямую после перезапуска"
@@ -754,6 +1036,7 @@ fn game_item(g: &GroupView, icons: &Icons) -> GameItem {
         pending: g.pending_restart,
         direct: g.direct,
         running: !g.pids.is_empty(),
+        questions: count(questions(g)),
         icon: icons.get(icons::source(&g.group), &g.group.name),
         letter,
         tone,
@@ -904,5 +1187,25 @@ mod tests {
         assert_eq!(phase(None, &failed), Phase::NoService);
         let off = state(Connection::Disconnected, true);
         assert_eq!(phase(Some(&off), &Launch::Running), Phase::Off);
+    }
+
+    #[test]
+    fn questions_wait_only_for_games_that_are_switched_on() {
+        let mut s = with_game(state(Connection::Disconnected, true), false);
+        let g = &mut s.groups[0];
+        assert_eq!(questions(g), 0);
+        g.candidates = vec![r"c:\guard\guard.exe".into()];
+        assert_eq!(questions(g), 1);
+        g.group.enabled = false;
+        assert_eq!(questions(g), 0);
+    }
+
+    #[test]
+    fn a_game_that_ignores_the_request_to_close_is_named() {
+        let s = with_game(state(Connection::Disconnected, true), false);
+        let name = Some(s.groups[0].group.name.clone());
+        assert_eq!(still_running(&s, &[7, 1]), name);
+        // It has been started again since.
+        assert_eq!(still_running(&s, &[7]), None);
     }
 }
